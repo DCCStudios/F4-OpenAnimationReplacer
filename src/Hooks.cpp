@@ -3060,11 +3060,12 @@ namespace
 	// the clip's LIVE trigger array by time and manually fires only the
 	// MISSING ones at their authored times — the same dispatch the replacement
 	// annotation path uses on every tactical reload. On a healthy play nothing
-	// is missing and nothing is armed; animations with intentionally empty
-	// trigger array must skipped the annotation backup. Early state exits are
-	// covered by the Deactivate-side flush (same end-window rule as
-	// FlushPendingEndAnnotations). Defined later in this file; needed by the
-	// flush below.
+	// is missing and nothing is armed. Generators flagged to leave annotations
+	// out of their trigger array skip the backup (see
+	// kClipFlagDontConvertAnnotationsToTriggers). Early state exits are covered
+	// by the Deactivate-side flush (same end-window rule as
+	// FlushPendingEndAnnotations).
+	// Defined later in this file; needed by the flush below.
 	static bool PlaySoundDirect(const char* a_soundName, RE::TESObjectREFR* a_refr);
 	static void QueueCustomEvents(RE::TESObjectREFR* a_refr, const std::vector<std::string>& a_events, const char* a_label);
 	// Per-graph opt-out of the vanilla annotation backup (Clips API v3).
@@ -3073,13 +3074,18 @@ namespace
 	static std::atomic<int> s_annotBackupExcludeCount{ 0 };
 	static bool ClipOnAnnotBackupExcludedGraph(RE::hkbClipGenerator* a_clip, const RE::hkbContext* a_context);
 
-    // hkbClipGenerator::Flags (Havok 2014):
-    // FLAG_DONT_CONVERT_ANNOTATIONS_TO_TRIGGERS tells _Activate to leave a
-    // generator's annotations out on purpose: e.g. mt\...\walkforward runs on
-    // two generators at once and only the one without the flag lists (and
-    // fires) FootLeft/FootRight. Diffing the flagged one counted every
-    // footstep as missing and fired it a second time (issue #11).
-    constexpr uint8_t kClipFlagDontConvertAnnotationsToTriggers = 0x10;
+	// hkbClipGenerator::Flags (Havok 2014):
+	// FLAG_DONT_CONVERT_ANNOTATIONS_TO_TRIGGERS tells _Activate to leave a
+	// generator's annotations out on purpose: e.g. mt\...\walkforward runs on
+	// two generators at once and only the one without the flag lists (and
+	// fires) FootLeft/FootRight. Diffing the flagged one counted every
+	// footstep as missing and fired it a second time (issue #11). The manual
+	// replacement-annotation path honors the flag for the same reason.
+	constexpr uint8_t kClipFlagDontConvertAnnotationsToTriggers = 0x10;
+	static bool ClipSkipsAnnotationTriggers(const RE::hkbClipGenerator* a_clip)
+	{
+		return (static_cast<uint8_t>(a_clip->flags) & kClipFlagDontConvertAnnotationsToTriggers) != 0;
+	}
 
 	struct VanillaAnnotEntry
 	{
@@ -3159,6 +3165,16 @@ namespace
 		RE::hkaAnimation* a_original, float a_startTime, const RE::hkbContext* a_context)
 	{
 		if (!a_clip || !a_original) return;
+		// The engine was told not to build annotation triggers for this
+		// generator (locomotion twins), so nothing is missing.
+		if (ClipSkipsAnnotationTriggers(a_clip)) {
+			static std::atomic<int> s_noConvertLog{ 0 };
+			if (s_noConvertLog.fetch_add(1, std::memory_order_relaxed) < 20) {
+				OAR_VLOG("[OAR-VanillaBackup] clipGen={:X} has FLAG_DONT_CONVERT_ANNOTATIONS_TO_TRIGGERS (flags={:#x}) — no backup",
+					reinterpret_cast<uintptr_t>(a_clip), static_cast<uint8_t>(a_clip->flags));
+			}
+			return;
+		}
 		// A plugin that owns this clip's graph opted out (Clips API
 		// SetAnnotationBackupEnabled(graph, false)): its trigger array is
 		// authoritative, so a "missing" annotation is intentional, not damage.
@@ -3166,18 +3182,6 @@ namespace
 			ClipOnAnnotBackupExcludedGraph(a_clip, a_context)) {
 			return;
 		}
-
-		// skipping animation flagged by engine to not have annotation triggers such as locomotion
-        if (static_cast<uint8_t>(a_clip->flags) & kClipFlagDontConvertAnnotationsToTriggers) {
-            static std::atomic<int> s_noConvertLog{0};
-            if (s_noConvertLog.fetch_add(1, std::memory_order_relaxed) < 20) {
-                OAR_VLOG("[OAR-VanillaBackup] clipGen={:X} has FLAG_DONT_CONVERT_ANNOTATIONS_TO_TRIGGERS "
-                         "(flags={:#x}) — no backup",
-                         reinterpret_cast<uintptr_t>(a_clip),
-                         static_cast<uint8_t>(a_clip->flags));
-            }
-            return;
-        }
 
 		std::vector<VanillaAnnotEntry> origAnnots;
 		CollectAnimAnnotationsTimed(a_original, origAnnots);
@@ -10539,7 +10543,19 @@ namespace
 		// suppression, and track-filter annotations (when ReplaceAnnotations is
 		// enabled on the submod) — migrate deliberately.
 		// ==============================================================================
-		if (bReplaceAnnot) {
+		// A generator flagged DONT_CONVERT_ANNOTATIONS_TO_TRIGGERS never fires
+		// its animation's annotations natively (its unflagged twin on the same
+		// file does), so the replacement's annotations stay silent on it too.
+		// Firing them here doubled every footstep of a replaced walk/run.
+		const bool clipSkipsAnnots = ClipSkipsAnnotationTriggers(a_this);
+		if (bReplaceAnnot && clipSkipsAnnots) {
+			static std::atomic<int> s_replSkipLog{ 0 };
+			if (s_replSkipLog.fetch_add(1, std::memory_order_relaxed) < 20) {
+				OAR_VLOG("[OAR-Annot] clipGen={:X} has FLAG_DONT_CONVERT_ANNOTATIONS_TO_TRIGGERS (flags={:#x}) — replacement annotations not fired",
+					reinterpret_cast<uintptr_t>(a_this), static_cast<uint8_t>(a_this->flags));
+			}
+		}
+		if (bReplaceAnnot && !clipSkipsAnnots) {
 			const auto& annotSuffix = cacheSuffix;
 			// Same owner selection as the animation itself — the fired
 			// annotations must come from the file that is actually playing.
