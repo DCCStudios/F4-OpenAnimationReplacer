@@ -36,6 +36,7 @@ void Settings::Load()
 	bFilterOutDuplicateAnimations = getB("General", "bFilterOutDuplicateAnimations", bFilterOutDuplicateAnimations);
 	bShowWelcomeBanner            = getB("General", "bShowWelcomeBanner", bShowWelcomeBanner);
 	bDirectPathMatching           = getB("General", "bDirectPathMatching", bDirectPathMatching);
+	bAutoReserveReloads           = getB("General", "bAutoReserveReloads", bAutoReserveReloads);
 	bSkeletonCompatibilityGate    = getB("General", "bSkeletonCompatibilityGate", bSkeletonCompatibilityGate);
 	bSeparateArchiveMods          = getB("General", "bSeparateArchiveMods", bSeparateArchiveMods);
 	iAutoReloadMode               = std::clamp(getI("General", "iAutoReloadMode", iAutoReloadMode), 0, 2);
@@ -129,6 +130,7 @@ void Settings::Save()
 	setB("General", "bFilterOutDuplicateAnimations", bFilterOutDuplicateAnimations);
 	setB("General", "bShowWelcomeBanner", bShowWelcomeBanner);
 	setB("General", "bDirectPathMatching", bDirectPathMatching);
+	setB("General", "bAutoReserveReloads", bAutoReserveReloads);
 	setB("General", "bSkeletonCompatibilityGate", bSkeletonCompatibilityGate);
 	setB("General", "bSeparateArchiveMods", bSeparateArchiveMods);
 	setI("General", "iAutoReloadMode", iAutoReloadMode);

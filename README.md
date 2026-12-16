@@ -208,6 +208,20 @@ sequenceDiagram
 A flat `WPNReload.hkx` in the SubMod root only matches clips directly under
 `Animations\`, or via leaf fallback / legacy mode (`bDirectPathMatching=0`).
 
+### Automatic reserve reloads
+
+If a weapon mod ships `WPNReloadReserve.hkx` or `WPNReloadTactical.hkx` beside
+`WPNReload.hkx` under `Meshes/Actors/.../Animations/`, OAR can use it directly.
+For the player, a partial reload uses the reserve clip and an empty reload
+keeps the normal clip. Each file matches only the reload in its own folder
+and view. Loose files take precedence over archived files. Within either
+source, `Reserve` wins over `Tactical`.
+
+These entries appear under **Reserve reloads (automatic)** with a default
+priority of `-100000`, so higher-priority OAR packs still win. Edits to the
+built-in settings apply to all entries in that group. To disable discovery,
+set `bAutoReserveReloads=0` in `[General]` in `OpenAnimationReplacer.ini`.
+
 ### Folder structure
 
 OAR looks for folders named `OpenAnimationReplacer` under `Data/Meshes/`.
@@ -378,6 +392,7 @@ OAR also scans `Actors/<race>/Character/Animations/` and, if needed, all of `Dat
 | `replaceOnEcho` | bool | true | Re-evaluate on echo / blend |
 | `replaceAnnotations` | bool | true | Use the replacement `.hkx`'s annotations (sounds, WeaponFire, CullBone, etc.). Behavior-authored triggers (weapon attach on equip, state-machine transitions) stay installed and fire natively; only annotation-derived triggers are filtered out. OAR then fires the replacement's annotations manually |
 | `preserveExtractedMotion` | bool | false | Keep the replacement `.hkx`'s root-motion reference frame (`hkaDefaultAnimatedReferenceFrame`) when building the runtime clone, after the packfile identifies it and the object validates. Enable only for donors authored with root motion; pose-only replacements should leave it off. Reload configs after changing it |
+| `exposeAnnotations` | bool | false | Keep the replacement clip's annotation tracks readable by other plugins, such as HaBCR. OAR still handles event dispatch. Requires `replaceAnnotations: true` and `playOnceFullBody: false`. OAR installs the clip during Update so the engine builds its triggers from the original. Reload configs after changing this option. |
 | `suppressAnnotations` | bool or string[] | -- | `true` mutes ALL of the replacement file's annotations; an array (e.g. `["WeaponFire", "SoundPlay.WPNRifleFire"]`) mutes only those, case-insensitive. Needs `replaceAnnotations: true`. Use for dry-fire/silent replacements whose source `.hkx` still carries annotations |
 | `playOnceFullBody` | bool | false | Keep vanilla triggers until anim completes (state machine exit). Prefer this for clips whose behavior graph needs its own exit signal |
 | `leafMatching` | bool | false | Match by **filename alone**, ignoring the folder path — and **outrank** exact-path submods whenever this submod's conditions pass. One `wpnmelee.hkx` here covers *every* weapon's `WPNMelee` clip, so a single conditioned submod replaces what would otherwise need a mirrored submod per weapon folder. When conditions fail, normal path matching applies untouched. Gate it with conditions: unconditioned, it claims every clip sharing the filename |
@@ -419,6 +434,7 @@ included in a mod release package.
 | | `bDisablePreloading` | `0` | Skip upfront `.hkx` preload |
 | | `bFilterOutDuplicateAnimations` | `1` | Dedupe registration |
 | | `bDirectPathMatching` | `1` | Exact path matching (default). `0` = leaf matching everywhere. Also in Settings |
+| | `bAutoReserveReloads` | `1` | Detect reserve reloads in loose files and BA2 archives. See [Automatic reserve reloads](#automatic-reserve-reloads) |
 | | `iAutoReloadMode` | `0` | `0` = auto-reload on last round (default), `1` = auto-reload on fire when empty, `2` = suppress auto-reload (reload key only). Engine auto-reloads are always suppressed so OAR can issue full-length reload-key reloads. Also in Settings |
 | | `bPlayDryFireSound` | `1` | Play a dry-fire click when firing on empty (weapon Attack Fail sound, or vanilla 10mm dry click). Also in Settings |
 | **UI** | `iToggleKey` | `60` (`0x3C`) | DIK scan code for UI toggle (default **F2**; rebind in Settings) |

@@ -885,7 +885,7 @@ void CurrentMagazineAmmoCondition::DrawEditWidgets(bool& a_dirty)
 	}
 }
 
-bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
+bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator* a_clipGen, const SubMod*) const
 {
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
@@ -899,7 +899,8 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 	// empty-reload branch at that same instant, so reading the graph's own
 	// ammo variable synchronizes this condition with the engine's animation
 	// choice by construction. Fall back to EquippedWeaponData when the graph
-	// does not expose the variable.
+	// does not expose the variable, or exposes it without maintaining it (see
+	// the note on s_graphAmmoLive below).
 	float ammoCount = -1.0f;
 	const char* ammoSource = "none";
 	{
@@ -912,6 +913,8 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 	}
 
 	float weaponDataAmmo = -1.0f;
+	RE::TESFormID weaponID = 0;
+	const void* weaponInstance = nullptr;
 	{
 		auto* mh = actor->currentProcess->middleHigh;
 		RE::BSAutoLock lock{ mh->equippedItemsLock };
@@ -920,6 +923,8 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 			auto* wd = static_cast<RE::EquippedWeaponData*>(eq.data.get());
 			if (!wd || !wd->ammo) continue;
 			weaponDataAmmo = static_cast<float>(wd->ammoCount);
+			if (eq.item.object) weaponID = eq.item.object->GetFormID();
+			weaponInstance = eq.item.instanceData.get();
 			break;
 		}
 	}
@@ -929,8 +934,39 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 		ammoSource = "weaponData";
 	}
 
-	// Field-verification diagnostic: a weapon whose graph exposes the variable
-	// but never maintains it shows up here as a persistent divergence.
+	// A graph can expose LoadedAmmoCount and never write it: it then reads 0
+	// with a loaded magazine (EFTPack AS VAL on 1.11.240: graph=0,
+	// weaponData=19), and "magazine not empty" could never pass. A zero from
+	// the graph is believed only where a value above zero was seen before from
+	// the same actor, weapon instance and view (a heuristic: the engine's
+	// variable cache does not say which graph answered). Until then
+	// the weapon's own count decides; in the last-round race the graph read
+	// exists for, that starts the replacement and the entry-grace
+	// re-evaluation in the Update hook ends it, as before that read existed.
+	if (weaponID != 0 && ammoSource[0] == 'g') {
+		struct GraphAmmoSource
+		{
+			RE::TESFormID actor, weapon;
+			const void* instance;
+			OARClipPerspective view;
+			bool operator==(const GraphAmmoSource&) const = default;
+		};
+		static std::mutex s_lock;
+		static GraphAmmoSource s_live{};  // last source whose graph value was above zero
+		static bool s_haveLive = false;
+		const GraphAmmoSource source{ actor->GetFormID(), weaponID, weaponInstance, GetPlayingClipPerspective(a_clipGen) };
+		std::scoped_lock lock{ s_lock };
+		if (ammoCount > 0.0f) {
+			s_haveLive = true;
+			s_live = source;
+		} else if (weaponDataAmmo > 0.0f && !(s_haveLive && s_live == source)) {
+			ammoCount = weaponDataAmmo;
+			ammoSource = "weaponData (graph not maintained)";
+		}
+	}
+
+	OAR_VLOG("[OAR-Cond] CurrentMagazineAmmo weapon={:08X} value={:.0f} weaponData={:.0f} source={}",
+		weaponID, ammoCount, weaponDataAmmo, ammoSource);
 	if (weaponDataAmmo >= 0.0f && ammoCount != weaponDataAmmo) {
 		static std::atomic<int> s_ammoDivergeLog{ 0 };
 		if (s_ammoDivergeLog.fetch_add(1, std::memory_order_relaxed) < 20) {
