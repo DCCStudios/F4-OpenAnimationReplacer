@@ -2373,9 +2373,28 @@ namespace
 	{
 		RE::hkaAnimation* clone{ nullptr };
 		RE::hkaAnimation* original{ nullptr };
+		RE::hkbClipGenerator* clip{ nullptr };  // the generator the clone was installed for
+		bool playEnded{ false };                // that play lost its slot with the clone still installed (Update restores at the key backfill)
 	};
 	static std::shared_mutex s_bindingSlotBackupMutex;
 	static std::unordered_map<RE::hkaAnimation**, BindingSlotBackup> s_bindingSlotBackup;
+	static std::atomic<bool> s_anyEndedBackup{ false };  // some backup is marked playEnded: Update looks for the leftover
+	// The play a_clip installed is over: its clone, if still bound, is a leftover for whoever meets it.
+	static void DisownBackupsLocked(RE::hkbClipGenerator* a_clip)  // caller holds s_bindingSlotBackupMutex exclusively
+	{
+		for (auto& [slot, bs] : s_bindingSlotBackup) {
+			if (bs.clip != a_clip) continue;
+			bs.clip = nullptr;
+			bs.playEnded = true;
+			s_anyEndedBackup.store(true, std::memory_order_relaxed);
+		}
+	}
+	static void RecountEndedBackupsLocked()  // caller holds s_bindingSlotBackupMutex exclusively
+	{
+		bool any = false;
+		for (auto& [slot, bs] : s_bindingSlotBackup) any = any || bs.playEnded;
+		s_anyEndedBackup.store(any, std::memory_order_relaxed);
+	}
 
 	// Track the active SubMod per clip for firing custom "on end" events at deactivation.
 	static std::shared_mutex s_activeSubModMutex;
@@ -2520,6 +2539,28 @@ namespace
 	// Cache clip suffixes from Activate (animationName may be cleared by Update time)
 	static std::shared_mutex s_clipSuffixMutex;
 	static std::unordered_map<RE::hkbClipGenerator*, std::string> s_clipSuffixCache;
+
+	// Verbose only: one line per lifecycle event of a reload clip (diagnosis of lost/stuck replacements).
+	static void ReloadTrace(RE::hkbClipGenerator* a_clip, const char* a_what, const std::string& a_detail = {},
+		bool a_readSlot = false)  // only from Update, where the slot is read anyway
+	{
+		if (!a_clip || !Settings::GetSingleton()->bVerboseLogging) return;
+		std::string suffix;
+		{
+			std::shared_lock lock(s_clipSuffixMutex);
+			if (auto it = s_clipSuffixCache.find(a_clip); it != s_clipSuffixCache.end()) suffix = it->second;
+		}
+		if (!suffix.ends_with("wpnreload") && !a_detail.ends_with("wpnreload")) return;
+		const char* slotState = "-";
+		if (a_readSlot) {
+			auto** slot = a_clip->GetAnimationSlot();
+			slotState = !slot || !*slot ? "null" :
+				AnimationCache::GetSingleton()->IsOurReplacement(*slot) ? "OUR CLONE" : "game";
+		}
+		logger::info("[OAR-ReloadTrace] {} clipGen={:X} key='{}' {} slot={}", a_what,
+			reinterpret_cast<uintptr_t>(a_clip), suffix, a_detail, slotState);
+	}
+
 
 	// Per-clip "does the cached suffix have ANY registered replacement" memo
 	// (perf plan phase 1). Guarded by s_clipSuffixMutex and bound to the suffix
@@ -4093,6 +4134,7 @@ void RestoreAllActiveReplacements()
 			restoredSlots++;
 		}
 		s_bindingSlotBackup.clear();
+		s_anyEndedBackup.store(false, std::memory_order_relaxed);
 	}
 	if (restoredSlots > 0) {
 		logger::info("[OAR-PreLoad] Restored {} surviving binding slots to game originals", restoredSlots);
@@ -4158,6 +4200,7 @@ void ClearClipRuntimeState()
 		// the old bindings (and thus these slot addresses) are being freed.
 		std::unique_lock lock(s_bindingSlotBackupMutex);
 		s_bindingSlotBackup.clear();
+		s_anyEndedBackup.store(false, std::memory_order_relaxed);
 	}
 	{
 		std::unique_lock lock(s_clipSuffixMutex);
@@ -5959,6 +6002,7 @@ namespace
 
 		if (auto** slot = a_clip->GetAnimationSlot(); slot && *slot &&
 			AnimationCache::GetSingleton()->IsOurReplacement(*slot)) {
+			ReloadTrace(a_clip, "re-key deferred", matchKey);
 			return;
 		}
 
@@ -6641,13 +6685,14 @@ namespace
 		static inline thread_local ReserveUpdateScope* current = nullptr;
 		ReserveUpdateScope(RE::hkbClipGenerator* a_clip, const RE::hkbContext* a_context) :
 			clip(a_clip), context(a_context), previous(current) { current = this; }
-		~ReserveUpdateScope() { current = previous; }
+		~ReserveUpdateScope();
 		ReserveUpdateScope(const ReserveUpdateScope&) = delete;
 		ReserveUpdateScope& operator=(const ReserveUpdateScope&) = delete;
 
 		RE::hkbClipGenerator* clip;
 		const RE::hkbContext* context;
 		ReserveUpdateScope* previous;
+		const char* exit = nullptr;  // why Update left before evaluating candidates (verbose log only)
 		std::optional<std::string> pathAfterActors;  // lowercase, from "actors\"; empty = not resolved
 	};
 	enum class ReserveMatch { kNotBuiltIn, kYes, kUnresolved, kNo };
@@ -7860,6 +7905,12 @@ namespace
 	{
 		OAR_PERF_SCOPE(kActivate);
 		ForgetReservePlay(a_this);
+		ReloadTrace(a_this, "Activate (key before)");
+		{
+			// Whatever this generator address installed before belongs to a play that is over.
+			std::unique_lock bsLock(s_bindingSlotBackupMutex);
+			DisownBackupsLocked(a_this);
+		}
 		// A generator can be reused for a different graph/actor: forget the memoised owner.
 		{
 			std::unique_lock olock(s_clipOwnerMutex);
@@ -8322,6 +8373,7 @@ namespace
 					s_clipMatchMemo.erase(a_this);  // suffix changed: re-decide
 				}
 			}
+			ReloadTrace(a_this, suffixChanged ? "Activate set key" : "Activate kept key");
 			// If the suffix changed for this clipGen pointer (engine reused the slot for a
 			// different logical clip), the cached "original" is now stale — clear it so the
 			// new original gets captured below. The cached real path may be stale too —
@@ -8711,6 +8763,28 @@ namespace
 		}
 	}
 
+	// Verbose only: say why a reload clip's Update ended before candidates were evaluated, once per change.
+	ReserveUpdateScope::~ReserveUpdateScope()
+	{
+		current = previous;
+		if (!exit || !Settings::GetSingleton()->bVerboseLogging) return;
+		std::string suffix;
+		{
+			std::shared_lock lock(s_clipSuffixMutex);
+			if (auto it = s_clipSuffixCache.find(clip); it != s_clipSuffixCache.end()) suffix = it->second;
+		}
+		if (!suffix.ends_with("wpnreload")) return;
+		static std::mutex s_lock;
+		static std::unordered_map<RE::hkbClipGenerator*, const char*> s_last;
+		std::scoped_lock lock{ s_lock };
+		if (s_last.size() > 512) s_last.clear();
+		auto& last = s_last[clip];
+		if (last == exit) return;
+		last = exit;
+		logger::info("[OAR-ReloadExit] '{}' clipGen={:X} t={:.3f}: {}", suffix, reinterpret_cast<uintptr_t>(clip),
+			clip->GetLocalTime(), exit);
+	}
+
 	void hkbClipGenerator_Update(RE::hkbClipGenerator* a_this, const RE::hkbContext* a_context, float a_timestep)
 	{
 		ReserveUpdateScope reserveScope(a_this, a_context);
@@ -8822,6 +8896,68 @@ namespace
 			cache->CaptureGameVtable(currentAnim);
 		}
 
+		// A clone left in the shared binding by a play that lost its slot (marked
+		// playEnded) is met by the next generator of that binding. Put the
+		// original back at its first Update with a live slot, before the key and
+		// memo are read: otherwise the re-key stays deferred "while our
+		// replacement occupies the slot" and the play runs the leftover
+		// unmanaged (3rd-person reloads, 2026-12-10). Written through this
+		// generator's own live slot; a failed restore keeps the mark. The
+		// generator that installed the clone un-marks instead while it still
+		// owns the record (a slot that only blinked mid-play); Activate and
+		// Deactivate give the record up.
+		if (s_anyEndedBackup.load(std::memory_order_relaxed)) {
+			if (auto** liveSlot = a_this->GetAnimationSlot(); liveSlot && *liveSlot) {
+				bool marked = false;
+				{
+					std::shared_lock bsLock(s_bindingSlotBackupMutex);
+					auto it = s_bindingSlotBackup.find(liveSlot);
+					marked = it != s_bindingSlotBackup.end() && it->second.playEnded;
+				}
+				if (marked) {
+					bool restored = false;
+					{
+						std::unique_lock bsLock(s_bindingSlotBackupMutex);
+						auto it = s_bindingSlotBackup.find(liveSlot);
+						if (it != s_bindingSlotBackup.end() && it->second.playEnded) {
+							if (it->second.clip == a_this) {
+								// Still the owner (no Activate/Deactivate since the install): the slot only blinked.
+								if (*liveSlot == it->second.clone) {
+									it->second.playEnded = false;
+									RecountEndedBackupsLocked();
+								}
+							} else if (*liveSlot != it->second.clone) {
+								s_bindingSlotBackup.erase(it);  // the slot moved on: nothing left to undo
+								RecountEndedBackupsLocked();
+							} else {
+								auto* cache = AnimationCache::GetSingleton();
+								auto* orig = cache->IsOurReplacement(*liveSlot) ? cache->GetOriginalFromReplacement(*liveSlot) : nullptr;
+								if (orig && !IsBadReadPtr(orig, sizeof(uintptr_t)) &&
+									IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
+									*liveSlot = orig;
+									s_bindingSlotBackup.erase(it);
+									RecountEndedBackupsLocked();
+									restored = true;
+								}
+							}
+						}
+					}
+					if (restored) {
+						// Key and memo were decided while the leftover hid the slot: rebuild both
+						// below and make the graph poll look at this clip again.
+						{
+							std::unique_lock lock(s_clipSuffixMutex);
+							s_clipSuffixCache.erase(a_this);
+							s_clipMatchMemo.erase(a_this);
+						}
+						s_playerGraphPollGeneration.fetch_add(1, std::memory_order_release);
+						logger::info("[OAR] Restored the original left by an ended play (clipGen={:X})",
+							reinterpret_cast<uintptr_t>(a_this));
+					}
+				}
+			}
+		}
+
 		// Look up the cached suffix (cached during Activate when animationName is still valid).
 		// The match memo lives under the same lock: when it already says "no
 		// registration" for this suffix at the current generation, skip copying
@@ -8859,6 +8995,7 @@ namespace
 				s_clipSuffixCache[a_this] = suffix;
 				s_clipMatchMemo.erase(a_this);  // suffix (re)set: re-decide
 			}
+			ReloadTrace(a_this, "Update backfilled key", suffix, true);
 		}
 
 		if (!memoNoMatch && suffix.empty()) return;
@@ -9132,6 +9269,7 @@ namespace
 				}
 			}
 			perfUpdate.Split(OARPerf::kUpdateNoMatch);
+			reserveScope.exit = "memo: no match";
 			return;
 		}
 
@@ -9227,6 +9365,7 @@ namespace
 							auto& attempts = s_clipRealPathAttempts[a_this];
 							if (attempts < kDirectPathDeferFrames) {
 								++attempts;
+								reserveScope.exit = "direct path: deferring (player clip)";
 								return;
 							}
 						}
@@ -9235,6 +9374,7 @@ namespace
 						// briefly rather than risk a wrong leaf-guess install.
 						std::unique_lock slock(s_clipRealPathStateMutex);
 						++s_clipRealPathAttempts[a_this];
+						reserveScope.exit = "direct path: attribution attempt";
 						return;
 					}
 					// Attribution exhausted: non-player clip — fall through to
@@ -9276,6 +9416,7 @@ namespace
 			if (leafIt == s_leafToFullSuffixes.end() || leafIt->second.empty()) {
 				RecordMatchDecision(a_this, MatchDecision::kNoRegistration);
 				perfUpdate.Split(OARPerf::kUpdateNoMatch);
+				reserveScope.exit = "no registration for suffix";
 				return;
 			}
 
@@ -9284,6 +9425,7 @@ namespace
 				// Conditions and annotations for this clip would run against the
 				// wrong actor. Skip this frame; the owner resolves on a later one.
 				LogUnresolvedClipActor("multi-match", a_this);
+				reserveScope.exit = "multi-match: owner unresolved";
 				return;
 			}
 
@@ -9542,6 +9684,7 @@ namespace
 				RE::TESObjectREFR* cleanRefr = ResolveClipOwner(a_this, a_context);
 				uint32_t cleanActorID = cleanRefr ? cleanRefr->GetFormID() : 0;
 				ActiveReplacementTracker::GetSingleton()->Remove(cleanActorID, leafName);
+				reserveScope.exit = "cleanup: no candidates";
 				return;
 			}
 
@@ -9563,6 +9706,7 @@ namespace
 				RecordMatchDecision(a_this, MatchDecision::kNoRegistration);
 				// Perf: attribute this call to the "no replacement" negative path.
 				perfUpdate.Split(OARPerf::kUpdateNoMatch);
+				reserveScope.exit = "no candidates for resolved suffix";
 				return;
 			}
 			candidatesPtr = &infoIt->second;
@@ -9584,6 +9728,25 @@ namespace
 					reinterpret_cast<uintptr_t>(a_this->GetAnimationControlRaw()));
 				s_slotNullLog++;
 			}
+			// A finished play can lose its control (and with it the route to
+			// the slot) before Deactivate runs: in the 3rd-person graph Deactivate
+			// arrives with the next activation, slot already unreachable, and
+			// the clone stays in the shared binding. Every later play of that
+			// binding then runs the leftover clone unmanaged (no re-key while our
+			// clone is in the slot, so no evaluation, no fired annotations, no
+			// ReloadComplete; Roni Glock 3rd person, 2026-12-10). Nothing is
+			// written from here - the remembered slot address may be dead. The
+			// play that installed through this generator is only marked as having
+			// lost its slot (at its end or by interruption); the next generator
+			// of that binding restores it through its own live slot (top of
+			// this hook). This generator itself un-marks there if its slot comes back.
+			{
+				std::unique_lock bsLock(s_bindingSlotBackupMutex);
+				for (auto& [slot, bs] : s_bindingSlotBackup) {
+					if (bs.clip == a_this) { bs.playEnded = true; s_anyEndedBackup.store(true, std::memory_order_relaxed); }
+				}
+			}
+			reserveScope.exit = "animation slot not ready";
 			return;
 		}
 
@@ -9668,6 +9831,7 @@ namespace
 							reinterpret_cast<uintptr_t>(current));
 						s_recoveryFailLog++;
 					}
+					reserveScope.exit = "original recovery failed";
 					return;
 				}
 				// orphanAnnotOnly: no valid original is expected (the game
@@ -9689,6 +9853,7 @@ namespace
 					resolvedSuffix, reinterpret_cast<uintptr_t>(a_this));
 				s_noOrigLog++;
 			}
+			reserveScope.exit = "no original animation";
 			return;
 		}
 
@@ -9699,8 +9864,10 @@ namespace
 			// AND the delivery target of every fired annotation (sounds, graph
 			// events such as ReloadComplete). An unresolved owner means skip.
 			LogUnresolvedClipActor("update/replace", a_this);
+			reserveScope.exit = "clip owner unresolved";
 			return;
 		}
+		reserveScope.exit = "evaluated";
 		// Event-log attribution data (only while a log window is open).
 		if (AnimationLog::GetSingleton()->IsEnabled()) {
 			RecordRecentClip(refr, a_this, suffix, a_this->GetLocalTime());
@@ -10398,6 +10565,9 @@ namespace
 							auto& bs = s_bindingSlotBackup[animSlot];
 							bs.clone = replacement;
 							bs.original = originalAnim;
+							bs.clip = a_this;
+							bs.playEnded = false;
+							RecountEndedBackupsLocked();
 						}
 
 						// When playOnceFullBody is active, keep original triggers intact so the
@@ -11164,6 +11334,7 @@ namespace
 	{
 		if (a_this) {
 			ForgetReservePlay(a_this);
+			ReloadTrace(a_this, "Deactivate");
 			s_playerGraphPollGeneration.fetch_add(1, std::memory_order_release);
 			ReleaseIdleStopSuppressionClip(a_this);
 			// Flush a still-pending kActivate log entry BEFORE dropping the
@@ -11233,6 +11404,13 @@ namespace
 			// leaving the clone is harmless.
 			// Runs after the annotation flush above, which needs the clone still
 			// in the slot for its duration read.
+			// A generator that goes away without a reachable slot (control gone
+			// after its last Update) leaves its clone behind unmarked; mark what
+			// it installed. The restore below erases the entry it undoes.
+			{
+				std::unique_lock bsLock(s_bindingSlotBackupMutex);
+				DisownBackupsLocked(a_this);
+			}
 			if (s_gameFullyLoaded.load()) {
 				if (auto** deactSlot = a_this->GetAnimationSlot(); deactSlot && *deactSlot) {
 					auto* deactCache = AnimationCache::GetSingleton();
@@ -11241,6 +11419,11 @@ namespace
 						if (deactOrig && !IsBadReadPtr(deactOrig, sizeof(uintptr_t)) &&
 							IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(deactOrig))) {
 							*deactSlot = deactOrig;
+							{
+								std::unique_lock bsLock(s_bindingSlotBackupMutex);
+								s_bindingSlotBackup.erase(deactSlot);
+								RecountEndedBackupsLocked();
+							}
 							static std::atomic<int> s_deactRestoreLog{ 0 };
 							if (s_deactRestoreLog.fetch_add(1, std::memory_order_relaxed) < 30) {
 								logger::info("[OAR] Deactivate: restored original into shared binding (clipGen={:X})",
