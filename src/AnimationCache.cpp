@@ -152,7 +152,7 @@ namespace
 }
 
 bool AnimationCache::LoadAnimation(const std::string& a_suffix, const std::filesystem::path& a_absolutePath,
-	const void* a_owner, int32_t a_priority, bool a_preserveExtractedMotion)
+	const void* a_owner, int32_t a_priority, bool a_preserveExtractedMotion, bool a_exposeAnnotations)
 {
 	std::error_code ec;
 	const auto diskSize = std::filesystem::file_size(a_absolutePath, ec);
@@ -165,7 +165,7 @@ bool AnimationCache::LoadAnimation(const std::string& a_suffix, const std::files
 
 	const auto pathStr = a_absolutePath.string();
 	if (TryRebindCached(a_suffix, pathStr, hasDiskMTime, static_cast<uint64_t>(diskSize),
-		diskMTime, a_owner, a_priority, a_preserveExtractedMotion)) {
+		diskMTime, a_owner, a_priority, a_preserveExtractedMotion, a_exposeAnnotations)) {
 		return true;
 	}
 
@@ -189,7 +189,7 @@ bool AnimationCache::LoadAnimation(const std::string& a_suffix, const std::files
 		return false;
 	}
 	return LoadAnimationBytes(a_suffix, pathStr, std::move(bytes), hasDiskMTime,
-		static_cast<uint64_t>(diskSize), diskMTime, a_owner, a_priority, a_preserveExtractedMotion);
+		static_cast<uint64_t>(diskSize), diskMTime, a_owner, a_priority, a_preserveExtractedMotion, a_exposeAnnotations);
 }
 
 namespace
@@ -207,7 +207,7 @@ namespace
 }
 
 bool AnimationCache::LoadAnimationResource(const std::string& a_suffix, const std::string& a_resourcePath,
-	const void* a_owner, int32_t a_priority, bool a_preserveExtractedMotion)
+	const void* a_owner, int32_t a_priority, bool a_preserveExtractedMotion, bool a_exposeAnnotations)
 {
 	// The game's BSResourceNiBinaryStream ctor can ACCESS-VIOLATE (CreateStandardContext
 	// null-deref) while the BA2 resource system is still registering archives during
@@ -216,14 +216,14 @@ bool AnimationCache::LoadAnimationResource(const std::string& a_suffix, const st
 	// the faulting resource instead of taking the whole game down on load.
 	__try {
 		return DoLoadAnimationResourceUnsafe(a_suffix, a_resourcePath, a_owner, a_priority,
-			a_preserveExtractedMotion);
+			a_preserveExtractedMotion, a_exposeAnnotations);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		return ReportResourceFaultAndFail("archive animation", a_resourcePath);
 	}
 }
 
 bool AnimationCache::DoLoadAnimationResourceUnsafe(const std::string& a_suffix, const std::string& a_resourcePath,
-	const void* a_owner, int32_t a_priority, bool a_preserveExtractedMotion)
+	const void* a_owner, int32_t a_priority, bool a_preserveExtractedMotion, bool a_exposeAnnotations)
 {
 	RE::BSResourceNiBinaryStream stream(a_resourcePath.c_str(), false, nullptr, true);
 	if (!stream) {
@@ -238,7 +238,7 @@ bool AnimationCache::DoLoadAnimationResourceUnsafe(const std::string& a_suffix, 
 		return false;
 	}
 	if (TryRebindCached(a_suffix, a_resourcePath, false,
-		static_cast<uint64_t>(bufferInfo.fileSize), {}, a_owner, a_priority, a_preserveExtractedMotion)) {
+		static_cast<uint64_t>(bufferInfo.fileSize), {}, a_owner, a_priority, a_preserveExtractedMotion, a_exposeAnnotations)) {
 		return true;
 	}
 
@@ -251,7 +251,7 @@ bool AnimationCache::DoLoadAnimationResourceUnsafe(const std::string& a_suffix, 
 	}
 
 	return LoadAnimationBytes(a_suffix, a_resourcePath, std::move(bytes), false,
-		static_cast<uint64_t>(bufferInfo.fileSize), {}, a_owner, a_priority, a_preserveExtractedMotion);
+		static_cast<uint64_t>(bufferInfo.fileSize), {}, a_owner, a_priority, a_preserveExtractedMotion, a_exposeAnnotations);
 }
 
 bool AnimationCache::ReadArchiveTextFile(const std::string& a_resourcePath, std::string& a_out)
@@ -295,7 +295,7 @@ bool AnimationCache::DoReadArchiveTextFileUnsafe(const std::string& a_resourcePa
 bool AnimationCache::LoadAnimationBytes(const std::string& a_suffix, std::string a_sourceIdentity,
 	std::vector<uint8_t>&& a_bytes, bool a_hasFileMTime, uint64_t a_sourceSize,
 	std::filesystem::file_time_type a_sourceMTime, const void* a_owner, int32_t a_priority,
-	bool a_preserveExtractedMotion)
+	bool a_preserveExtractedMotion, bool a_exposeAnnotations)
 {
 	// Opt-in only: resolve the reference-frame vtable before this file parses so
 	// its reference-frame fixups get stamped inline. Pose-only replacements never
@@ -311,7 +311,7 @@ bool AnimationCache::LoadAnimationBytes(const std::string& a_suffix, std::string
 	}
 
 	if (TryRebindCached(a_suffix, a_sourceIdentity, a_hasFileMTime, sourceSize,
-		a_sourceMTime, a_owner, a_priority, a_preserveExtractedMotion)) {
+		a_sourceMTime, a_owner, a_priority, a_preserveExtractedMotion, a_exposeAnnotations)) {
 		return true;
 	}
 
@@ -320,6 +320,7 @@ bool AnimationCache::LoadAnimationBytes(const std::string& a_suffix, std::string
 	entry->owner = a_owner;
 	entry->priority = a_priority;
 	entry->preserveExtractedMotion = a_preserveExtractedMotion;
+	entry->exposeAnnotations = a_exposeAnnotations;
 	entry->fileSize = sourceSize;
 	entry->fileMTime = a_sourceMTime;
 	entry->hasFileMTime = a_hasFileMTime;
@@ -384,7 +385,7 @@ bool AnimationCache::LoadAnimationBytes(const std::string& a_suffix, std::string
 bool AnimationCache::TryRebindCached(const std::string& a_suffix,
 	std::string_view a_sourceIdentity, bool a_hasFileMTime, std::uint64_t a_sourceSize,
 	std::filesystem::file_time_type a_sourceMTime, const void* a_owner, int32_t a_priority,
-	bool a_preserveExtractedMotion)
+	bool a_preserveExtractedMotion, bool a_exposeAnnotations)
 {
 	std::unique_lock lock(m_mutex);
 	auto it = m_cache.find(a_suffix);
@@ -398,7 +399,8 @@ bool AnimationCache::TryRebindCached(const std::string& a_suffix,
 		if (existing->fileSize != a_sourceSize || !timestampMatches) continue;
 
 		if (a_preserveExtractedMotion) m_anyPreserveEntries.store(true, std::memory_order_relaxed);
-		if (existing->preserveExtractedMotion != a_preserveExtractedMotion) {
+		if (existing->preserveExtractedMotion != a_preserveExtractedMotion ||
+			existing->exposeAnnotations != a_exposeAnnotations) {
 			// A config reload flipped this policy without changing the file.
 			// Existing clones embed the old m_extractedMotion choice, so retire
 			// them (a live clip may still hold one) and force the next query to
@@ -408,6 +410,7 @@ bool AnimationCache::TryRebindCached(const std::string& a_suffix,
 		existing->owner = a_owner;
 		existing->priority = a_priority;
 		existing->preserveExtractedMotion = a_preserveExtractedMotion;
+		existing->exposeAnnotations = a_exposeAnnotations;
 		existing->pendingRebind = false;
 		for (const auto& clone : existing->clones) {
 			if (const auto lookup = m_cloneLookup.find(clone.clone); lookup != m_cloneLookup.end()) {
@@ -449,7 +452,7 @@ AnimationCache::CachedAnimation* AnimationCache::SelectEntry(const std::string& 
 	// An exact owner gets its own file or nothing; nobody else gets an exact owner's file.
 	if (a_owner && m_exactOwners.contains(a_owner)) return nullptr;
 	for (auto& entry : it->second) {
-		if (entry && !m_exactOwners.contains(entry->owner)) return entry.get();
+		if (entry && !m_exactOwners.contains(entry->owner) && !entry->exposeAnnotations) return entry.get();
 	}
 	return nullptr;
 }
@@ -598,6 +601,35 @@ RE::hkaAnimation* AnimationCache::GetCachedAnimation(const std::string& a_suffix
 		return entry->animation;
 	}
 	return nullptr;
+}
+
+// exposeAnnotations: the clone hands these tracks to the engine and other plugins, so every
+// array (tracks 0x18 each, annotations 0x10 each) and every NUL-terminated text must lie in the
+// retained file buffer. Layout as in the annotation parse in GetOrBuildRuntimeAnim.
+static bool AnnotationTracksInBuffer(const uint8_t* a_tracks, int32_t a_count, const uint8_t* a_buf, size_t a_size)
+{
+	const auto begin = reinterpret_cast<uintptr_t>(a_buf), end = begin + a_size;
+	auto inside = [&](const void* p, size_t n) {
+		const auto a = reinterpret_cast<uintptr_t>(p);
+		return a >= begin && a <= end && n <= end - a;
+	};
+	if (!a_buf || a_count <= 0 || a_count > 0x400 || !inside(a_tracks, static_cast<size_t>(a_count) * 0x18)) return false;
+	for (int32_t t = 0; t < a_count; ++t) {
+		const uint8_t* track = a_tracks + t * 0x18;
+		const auto* annots = *reinterpret_cast<const uint8_t* const*>(track + 0x08);
+		const int32_t n = *reinterpret_cast<const int32_t*>(track + 0x10);
+		if (n < 0 || n > 0x10000) return false;
+		if (n == 0) continue;
+		if (!inside(annots, static_cast<size_t>(n) * 0x10)) return false;
+		for (int32_t a = 0; a < n; ++a) {
+			const auto raw = *reinterpret_cast<const uintptr_t*>(annots + a * 0x10 + 0x08) & ~uintptr_t(1);
+			const auto* txt = reinterpret_cast<const char*>(raw);
+			if (!raw || !inside(txt, 1)) return false;
+			const auto left = end - raw;
+			if (!std::memchr(txt, 0, left)) return false;
+		}
+	}
+	return true;
 }
 
 RE::hkaAnimation* AnimationCache::GetOrBuildRuntimeAnim(const std::string& a_suffix, RE::hkaAnimation* a_gameAnim,
@@ -764,7 +796,12 @@ RE::hkaAnimation* AnimationCache::GetOrBuildRuntimeAnim(const std::string& a_suf
 	// hkaAnnotationTrack layout: +0x00 = trackName (hkStringPtr, 8 bytes)
 	//                            +0x08 = hkArray<Annotation> annotations
 	// Annotation layout: +0x00 = time (float), +0x04 = pad, +0x08 = text (hkStringPtr)
-	if (entry.annotations.empty()) {
+	const bool exposeTracks = entry.exposeAnnotations &&
+		AnnotationTracksInBuffer(*reinterpret_cast<uint8_t**>(ourBytes + 0x28),
+			*reinterpret_cast<int32_t*>(ourBytes + 0x30), entry.fileData.data(), entry.fileData.size());
+	if (entry.exposeAnnotations && !exposeTracks)
+		logger::warn("[OAR-Annot] '{}': annotation tracks not inside the file buffer; not exposed, not parsed", entry.filePath);
+	if (entry.annotations.empty() && (!entry.exposeAnnotations || exposeTracks)) {
 		auto* annotTrackPtr = *reinterpret_cast<uint8_t**>(ourBytes + 0x28);
 		int32_t annotTrackCount = *reinterpret_cast<int32_t*>(ourBytes + 0x30);
 
@@ -862,14 +899,22 @@ RE::hkaAnimation* AnimationCache::GetOrBuildRuntimeAnim(const std::string& a_suf
 
 	// 2. annotationTracks at +0x28: points to game's annotation data.
 	//    Use a safe dummy pointer with size=0 and DONT_DEALLOCATE.
+	//    exposeAnnotations: point at OUR file's tracks instead (inside the
+	//    retained fileData, never freed), still DONT_DEALLOCATE.
 	{
 		static uint8_t* s_dummyAnnotData = nullptr;
 		if (!s_dummyAnnotData) {
 			s_dummyAnnotData = new uint8_t[64]();
 		}
-		*reinterpret_cast<uintptr_t*>(cloneBase + 0x28) = reinterpret_cast<uintptr_t>(s_dummyAnnotData);
-		*reinterpret_cast<int32_t*>(cloneBase + 0x30) = 0;            // size = 0
-		*reinterpret_cast<uint32_t*>(cloneBase + 0x34) = 0x80000000u; // DONT_DEALLOCATE
+		auto* ourTracks = *reinterpret_cast<uint8_t**>(ourBytes + 0x28);
+		const int32_t ourTrackCount = *reinterpret_cast<int32_t*>(ourBytes + 0x30);
+		const bool expose = exposeTracks;
+		*reinterpret_cast<uintptr_t*>(cloneBase + 0x28) =
+			reinterpret_cast<uintptr_t>(expose ? ourTracks : s_dummyAnnotData);
+		*reinterpret_cast<int32_t*>(cloneBase + 0x30) = expose ? ourTrackCount : 0;
+		// capacityAndFlags: DONT_DEALLOCATE | capacity (= size when exposed)
+		*reinterpret_cast<uint32_t*>(cloneBase + 0x34) = 0x80000000u | static_cast<uint32_t>(expose ? ourTrackCount : 0);
+		if (expose) OAR_VLOG("[OAR-Annot] Clone '{}': annotation tracks exposed ({} tracks)", entry.filePath, ourTrackCount);
 	}
 
 	OAR_VLOG("[OAR-Annot] Clone '{}': patched extractedMotion+annotationTracks, {} parsed replacement annotations (using trigger NULLing + manual firing)",

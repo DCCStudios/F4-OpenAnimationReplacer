@@ -894,6 +894,7 @@ namespace Parsing
 		if (json.contains("shareRandomResults")) a_subMod->SetShareRandomResults(json["shareRandomResults"].get<bool>());
 		if (json.contains("replaceAnnotations")) a_subMod->SetReplaceAnnotations(json["replaceAnnotations"].get<bool>());
 		if (json.contains("preserveExtractedMotion")) a_subMod->SetPreserveExtractedMotion(json["preserveExtractedMotion"].get<bool>());
+		if (json.contains("exposeAnnotations")) a_subMod->SetExposeAnnotations(json["exposeAnnotations"].get<bool>());
 
 		// "suppressAnnotations": true mutes ALL annotations of the replacement
 		// file; an array of strings mutes only those (case-insensitive, full
@@ -1060,6 +1061,7 @@ namespace Parsing
 		if (json.contains("replaceOnEcho")) a_subMod->SetReplaceOnEcho(json["replaceOnEcho"].get<bool>());
 		if (json.contains("replaceAnnotations")) a_subMod->SetReplaceAnnotations(json["replaceAnnotations"].get<bool>());
 		if (json.contains("preserveExtractedMotion")) a_subMod->SetPreserveExtractedMotion(json["preserveExtractedMotion"].get<bool>());
+		if (json.contains("exposeAnnotations")) a_subMod->SetExposeAnnotations(json["exposeAnnotations"].get<bool>());
 		if (json.contains("suppressAnnotations")) {
 			const auto& sa = json["suppressAnnotations"];
 			if (sa.is_boolean()) {

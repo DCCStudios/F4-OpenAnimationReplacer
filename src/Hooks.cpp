@@ -4952,6 +4952,7 @@ namespace
 			const void* owner;
 			int32_t priority;
 			bool preserveExtractedMotion;
+			bool exposeAnnotations;
 		};
 		std::vector<PreloadItem> looseWork;
 		std::vector<DeferredArchiveItem> archiveWork;
@@ -4977,7 +4978,8 @@ namespace
 				if (info.archiveResource) {
 					const auto priority = info.parentSubMod ? info.parentSubMod->GetPriority() : 0;
 					archiveWork.push_back({ suffix, info.resourcePath, info.parentSubMod, priority,
-						info.parentSubMod ? info.parentSubMod->GetPreserveExtractedMotion() : false });
+						info.parentSubMod ? info.parentSubMod->GetPreserveExtractedMotion() : false,
+						info.parentSubMod && info.parentSubMod->WantsExposedAnnotations() });
 				} else {
 					looseWork.push_back({ suffix, &info });
 				}
@@ -5003,7 +5005,8 @@ namespace
 				const auto priority = item.info->parentSubMod ? item.info->parentSubMod->GetPriority() : 0;
 				const bool loadedFromSource = cache->LoadAnimation(
 					item.suffix, item.info->absoluteDiskPath, item.info->parentSubMod, priority,
-					item.info->parentSubMod ? item.info->parentSubMod->GetPreserveExtractedMotion() : false);
+					item.info->parentSubMod ? item.info->parentSubMod->GetPreserveExtractedMotion() : false,
+					item.info->parentSubMod && item.info->parentSubMod->WantsExposedAnnotations());
 				if (loadedFromSource) {
 					loaded.fetch_add(1, std::memory_order_relaxed);
 				} else {
@@ -5090,7 +5093,7 @@ namespace
 				for (; state->next < end; ++state->next) {
 					const auto& it = state->items[state->next];
 					if (cache->LoadAnimationResource(it.suffix, it.resourcePath, it.owner, it.priority,
-						it.preserveExtractedMotion)) {
+						it.preserveExtractedMotion, it.exposeAnnotations)) {
 						++state->loaded;
 					} else {
 						++state->failed;
@@ -8140,6 +8143,20 @@ namespace
 										winner->parentSubMod);
 									if (replacement) preSwapWinner = winner;
 								}
+							}
+
+							// exposeAnnotations: never pre-swap. _Activate would build this play's
+							// triggers from the clone's (exposed) annotations, and if Update then
+							// rejects the replacement RestoreClipTriggers would hand the replacement's
+							// events to the original play. Treated as no winner: the control is built
+							// from the original (a leftover clone is restored below) and the Update
+							// hook installs the replacement, as on a deferred direct-path play.
+							// Decided by the clone itself (its owner's settings may have changed in the UI
+							// since it was built); OAR's other clones always carry 0 tracks.
+							if (replacement && *reinterpret_cast<const int32_t*>(
+									reinterpret_cast<const uint8_t*>(replacement) + 0x30) > 0) {
+								replacement = nullptr;
+								preSwapWinner = nullptr;
 							}
 
 							// No winner this activation, but the slot may still hold OUR

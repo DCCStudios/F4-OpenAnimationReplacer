@@ -116,6 +116,8 @@ public:
 		// Keep the replacement's extracted-motion reference frame when building
 		// the runtime clone (opt-in via the SubMod flag; see ReplacerMods.h).
 		bool preserveExtractedMotion{ false };
+		// Clones keep this file's annotation tracks (SubMod::WantsExposedAnnotations).
+		bool exposeAnnotations{ false };
 		// The extracted-motion pointer is preserved only when the packfile
 		// identifies it as a supported hkaDefaultAnimatedReferenceFrame. Do not
 		// infer this from a non-null +0x20 pointer: weapon packfiles commonly
@@ -155,10 +157,10 @@ public:
 
 	bool LoadAnimation(const std::string& a_suffix, const std::filesystem::path& a_absolutePath,
 		const void* a_owner = nullptr, int32_t a_priority = 0,
-		bool a_preserveExtractedMotion = false);
+		bool a_preserveExtractedMotion = false, bool a_exposeAnnotations = false);
 	bool LoadAnimationResource(const std::string& a_suffix, const std::string& a_resourcePath,
 		const void* a_owner = nullptr, int32_t a_priority = 0,
-		bool a_preserveExtractedMotion = false);
+		bool a_preserveExtractedMotion = false, bool a_exposeAnnotations = false);
 	// Read an archived (BSResource) text file fully into a_out via the same
 	// resource-stream idiom LoadAnimationResource uses. Intended for small OAR
 	// config.json / user.json files packaged inside a BA2. Returns false on any
@@ -239,16 +241,16 @@ private:
 	// violation during startup archive registration; an AV is SEH, not C++, so a
 	// try/catch cannot catch it — the wrapper must use __try/__except).
 	bool DoLoadAnimationResourceUnsafe(const std::string& a_suffix, const std::string& a_resourcePath,
-		const void* a_owner, int32_t a_priority, bool a_preserveExtractedMotion);
+		const void* a_owner, int32_t a_priority, bool a_preserveExtractedMotion, bool a_exposeAnnotations);
 	static bool DoReadArchiveTextFileUnsafe(const std::string& a_resourcePath, std::string& a_out);
 	bool TryRebindCached(const std::string& a_suffix, std::string_view a_sourceIdentity,
 		bool a_hasFileMTime, std::uint64_t a_sourceSize,
 		std::filesystem::file_time_type a_sourceMTime, const void* a_owner,
-		int32_t a_priority, bool a_preserveExtractedMotion);
+		int32_t a_priority, bool a_preserveExtractedMotion, bool a_exposeAnnotations);
 	bool LoadAnimationBytes(const std::string& a_suffix, std::string a_sourceIdentity,
 		std::vector<uint8_t>&& a_bytes, bool a_hasFileMTime, uint64_t a_sourceSize,
 		std::filesystem::file_time_type a_sourceMTime, const void* a_owner, int32_t a_priority,
-		bool a_preserveExtractedMotion);
+		bool a_preserveExtractedMotion, bool a_exposeAnnotations);
 	RE::hkaAnimation* FindAnimationInBuffer(uint8_t* a_data, size_t a_size, uintptr_t a_vtable);
 	// Resolve the hkaDefaultAnimatedReferenceFrame vtable from CommonLib's
 	// Address Library (id 587967 — verified stable across OG/NG/AE), and, on

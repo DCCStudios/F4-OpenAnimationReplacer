@@ -1212,6 +1212,7 @@ void UIMain::DrawSubModDetails(SubMod* a_subMod)
 				json["shareRandomResults"] = a_subMod->GetShareRandomResults();
 				json["replaceAnnotations"] = a_subMod->GetReplaceAnnotations();
 			json["preserveExtractedMotion"] = a_subMod->GetPreserveExtractedMotion();
+			json["exposeAnnotations"] = a_subMod->GetExposeAnnotations();
 			// Round-trip annotation suppression so a UI save can't drop it.
 			if (a_subMod->suppressAllAnnotations)
 				json["suppressAnnotations"] = true;

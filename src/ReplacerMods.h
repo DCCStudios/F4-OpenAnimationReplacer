@@ -50,6 +50,9 @@ public:
 	bool GetShareRandomResults() const { return shareRandomResults; }
 	bool GetReplaceAnnotations() const { return replaceAnnotations; }
 	bool GetPreserveExtractedMotion() const { return preserveExtractedMotion; }
+	bool GetExposeAnnotations() const { return exposeAnnotations; }
+	// Effective: OAR must fire the annotations itself and filter the engine's copies from the first frame.
+	bool WantsExposedAnnotations() const { return exposeAnnotations && replaceAnnotations && !GetPlayOnceFullBody(); }
 	// True when the given annotation text must NOT be fired for this SubMod's
 	// replacements. Matches the FULL annotation text case-insensitively (e.g.
 	// "WeaponFire" or "SoundPlay.WPNRifleFire"). suppressAllAnnotations mutes
@@ -98,6 +101,7 @@ public:
 	void SetShareRandomResults(bool a_val) { shareRandomResults = a_val; }
 	void SetReplaceAnnotations(bool a_val) { replaceAnnotations = a_val; }
 	void SetPreserveExtractedMotion(bool a_val) { preserveExtractedMotion = a_val; }
+	void SetExposeAnnotations(bool a_val) { exposeAnnotations = a_val; }
 	void SetDirty(bool a_dirty) { dirty = a_dirty; }
 	void SetConditionSet(std::unique_ptr<ConditionSet> a_set) { conditionSet = std::move(a_set); }
 	void AddReplacementAnimation(ReplacementAnimation* a_anim) { replacementAnimations.push_back(a_anim); }
@@ -119,6 +123,11 @@ public:
 	// replacements are pose-only and inheriting donor root motion would move the
 	// actor. Only a validated hkaDefaultAnimatedReferenceFrame is ever kept.
 	bool preserveExtractedMotion{ false };
+	// Leave the replacement file's own annotation tracks on the runtime clone so other plugins that read
+	// the playing animation's annotations (HaBCR's loop markers) see them. OAR still fires them itself.
+	// Effective only with replaceAnnotations and without playOnceFullBody (WantsExposedAnnotations); stored
+	// on the cache entry at preload. Such clips are never pre-swapped at Activate (see the Activate hook).
+	bool exposeAnnotations{ false };
 	// Annotation suppression: config "suppressAnnotations" accepts true (mute
 	// ALL annotations of the replacement file) or an array of annotation names
 	// to mute selectively. Only applies while this SubMod's replacement is
