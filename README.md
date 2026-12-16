@@ -208,6 +208,20 @@ sequenceDiagram
 A flat `WPNReload.hkx` in the SubMod root only matches clips directly under
 `Animations\`, or via leaf fallback / legacy mode (`bDirectPathMatching=0`).
 
+### Automatic reserve reloads
+
+If a weapon mod ships `WPNReloadReserve.hkx` or `WPNReloadTactical.hkx` beside
+`WPNReload.hkx` under `Meshes/Actors/.../Animations/`, OAR can use it directly.
+For the player, a partial reload uses the reserve clip and an empty reload
+keeps the normal clip. Each file matches only the reload in its own folder
+and view. Loose files take precedence over archived files. Within either
+source, `Reserve` wins over `Tactical`.
+
+These entries appear under **Reserve reloads (automatic)** with a default
+priority of `-100000`, so higher-priority OAR packs still win. Edits to the
+built-in settings apply to all entries in that group. To disable discovery,
+set `bAutoReserveReloads=0` in `[General]` in `OpenAnimationReplacer.ini`.
+
 ### Folder structure
 
 OAR looks for folders named `OpenAnimationReplacer` under `Data/Meshes/`.
@@ -419,6 +433,7 @@ included in a mod release package.
 | | `bDisablePreloading` | `0` | Skip upfront `.hkx` preload |
 | | `bFilterOutDuplicateAnimations` | `1` | Dedupe registration |
 | | `bDirectPathMatching` | `1` | Exact path matching (default). `0` = leaf matching everywhere. Also in Settings |
+| | `bAutoReserveReloads` | `1` | Detect reserve reloads in loose files and BA2 archives. See [Automatic reserve reloads](#automatic-reserve-reloads) |
 | | `iAutoReloadMode` | `0` | `0` = auto-reload on last round (default), `1` = auto-reload on fire when empty, `2` = suppress auto-reload (reload key only). Engine auto-reloads are always suppressed so OAR can issue full-length reload-key reloads. Also in Settings |
 | | `bPlayDryFireSound` | `1` | Play a dry-fire click when firing on empty (weapon Attack Fail sound, or vanilla 10mm dry click). Also in Settings |
 | **UI** | `iToggleKey` | `60` (`0x3C`) | DIK scan code for UI toggle (default **F2**; rebind in Settings) |

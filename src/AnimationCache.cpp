@@ -446,7 +446,12 @@ AnimationCache::CachedAnimation* AnimationCache::SelectEntry(const std::string& 
 				it->second[0] ? it->second[0]->filePath : "(null)");
 		}
 	}
-	return it->second[0].get();
+	// An exact owner gets its own file or nothing; nobody else gets an exact owner's file.
+	if (a_owner && m_exactOwners.contains(a_owner)) return nullptr;
+	for (auto& entry : it->second) {
+		if (entry && !m_exactOwners.contains(entry->owner)) return entry.get();
+	}
+	return nullptr;
 }
 
 bool AnimationCache::CaptureGameVtable(const RE::hkaAnimation* a_gameAnim)

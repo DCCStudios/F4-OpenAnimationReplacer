@@ -31,6 +31,11 @@ public:
 	// When false, the legacy leaf-matching behavior is used everywhere.
 	bool  bDirectPathMatching{ true };
 
+	// Tactical Reload layout read natively: a WPNReloadReserve.hkx (or
+	// WPNReloadTactical.hkx) beside a WPNReload.hkx replaces that reload while
+	// the player's magazine is not empty. No converted OAR folders needed.
+	bool  bAutoReserveReloads{ true };
+
 	// Optional cross-skeleton safety gate. When enabled, replacement candidates
 	// whose authored skeleton root/perspective differs from the playing clip are
 	// rejected. Disabled by default because special idles can legitimately play

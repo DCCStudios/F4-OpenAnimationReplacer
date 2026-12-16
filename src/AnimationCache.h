@@ -262,6 +262,18 @@ private:
 	// Caller must hold m_mutex (shared or unique).
 	CachedAnimation* SelectEntry(const std::string& a_suffix, const void* a_owner) const;
 
+public:
+	// Files of this owner are never the 'highest-priority file' fallback of SelectEntry: they are served to
+	// that owner only (built-in reserve reloads: both views share a suffix, the files do not share a skeleton).
+	void MarkExactOwner(const void* a_owner)
+	{
+		std::unique_lock lock(m_mutex);
+		m_exactOwners.insert(a_owner);
+	}
+
+private:
+	std::unordered_set<const void*> m_exactOwners;  // protected by m_mutex
+
 	// Move ONE clone's buffer into the keep-alive retirement list and remove
 	// it from the entry's clone set. Caller must hold m_mutex (unique).
 	void RetireSingleCloneLocked(CachedAnimation& a_entry, size_t a_index,
