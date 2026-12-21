@@ -63,6 +63,7 @@ public:
 	// vanilla WPNPistol10mmFireDry click when the weapon has none (same
 	// behavior as the original ManualReloadF4SE mod).
 	bool  bPlayDryFireSound{ true };
+	bool  bKeepContactsDuringBlends{ true };
 
 	// DIK scan code for the UI toggle hotkey. Default 0x3C = F2.
 	std::uint32_t iToggleKey{ 0x3C };

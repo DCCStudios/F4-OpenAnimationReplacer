@@ -400,6 +400,7 @@ namespace
 			// once the load has finished this is a no-op.
 			OpenAnimationReplacer::GetSingleton()->WaitForBackgroundLoad();
 			SetGameFullyLoaded(false);
+			SetSaveLoadInProgress(true);
 			// Un-replace everything while the recorded originals are still
 			// valid — clips that carry a replacement across the load become
 			// unrecoverable orphans otherwise (see RestoreAllActiveReplacements).
@@ -431,6 +432,7 @@ namespace
 			if (!HasActiveReplacements()) {
 				Hooks::LoadClipsHooks::TryDeferredInjection();
 			}
+			SetSaveLoadInProgress(false);
 			SetGameFullyLoaded(true);
 			logger::info("[OAR] Game fully loaded, clip hooks active");
 			break;
@@ -457,6 +459,33 @@ namespace
 		default:
 			break;
 		}
+	}
+}
+
+void OAR_OnWorldEnteredWithoutLoadMessage()
+{
+	logger::info("[OAR] Player is in the world with no kNewGame/kPostLoadGame (console coc from the main menu?) - running load setup");
+	// Same steps as kNewGame, plus the deferred injection kPostLoadGame does.
+	OpenAnimationReplacer::GetSingleton()->WaitForBackgroundLoad();
+	ActiveClipManager::GetSingleton()->ClearAll();
+	Settings::GetSingleton()->Load();
+	AnimationLog::GetSingleton()->SetMaxEntries(Settings::GetSingleton()->iMaxLogEntries);
+	ClearCharacterCache();
+	ClearClipRuntimeState();
+	FormRegistry::GetSingleton()->InvalidateCache();
+	if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+		RegisterActorCharacter(player);
+	}
+	PopulateKnownStringData();
+	RefreshWeaponAnimFolder();
+	RegisterWeaponEquipListener();
+	if (!HasActiveReplacements()) {
+		Hooks::LoadClipsHooks::TryDeferredInjection();
+	}
+	SetGameFullyLoaded(true);
+	logger::info("[OAR] Game fully loaded (no load message), clip hooks active");
+	if (auto log = spdlog::default_logger()) {
+		log->flush();
 	}
 }
 

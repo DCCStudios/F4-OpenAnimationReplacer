@@ -1,5 +1,9 @@
 # OpenAnimationReplacer Development Status
 
+## Dynamic bones (design only, 2026-12-13)
+
+Design and static reverse engineering record: `docs/DYNAMIC_BONES_DESIGN.md`. Nothing is implemented and nothing was run in game. Analysis helper: `tools/re/relib.py`. v1.1.16 (PR #13 footstep fix plus the replacement-annotation flag gate) was released the same day and has had no in-game test.
+
 ## Objective
 
 Add an opt-in submod setting for special idles that prevents the source idle from entering the full-body graph. OAR should instead advance the selected replacement independently and apply only its track-filtered transforms over the normal animation graph. Align the existing IdleStop option with the behavior used by `PluginTemplate/fallout4-idlestopfix-main`.

@@ -95,6 +95,15 @@ float NumericComponent::GetValue(RE::TESObjectREFR* a_refr) const
 		}
 		return 0.0f;
 	case ValueType::kActorValue:
+		// Resolved per call: the struct has no cache slot, and DLL-created
+		// ActorValues can register after config parse.
+		if (a_refr && !actorValueName.empty()) {
+			if (auto* actor = a_refr->As<RE::Actor>()) {
+				if (auto* avInfo = RE::TESForm::GetFormByEditorID<RE::ActorValueInfo>(actorValueName)) {
+					return actor->GetActorValue(*avInfo);
+				}
+			}
+		}
 		return 0.0f;
 	default:
 		return 0.0f;
@@ -224,11 +233,28 @@ bool IsInCombatCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGen
 	return actor->IsInCombat();
 }
 
+// Milliseconds since the player was last seen sprinting by the per-frame
+// tracker, or -1 when never. Defined next to the tracker below.
+static int64_t MsSincePlayerSprint();
+
 bool IsSprintingCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!a_refr) return false;
 	auto* player = a_refr->As<RE::PlayerCharacter>();
-	if (player) return player->sprintToggled;
+	if (player) {
+		// The engine's own sprint query. PlayerCharacter::sprintToggled is the
+		// toggle request, not the state: in the 2026-12-13 recording it was true
+		// for 14 frames at sprint start, false for the 225 frames of sprinting
+		// that followed, and true again for 40 frames as the sprint ended.
+		if (player->DoGetSprinting()) return true;
+		// Grace window, same idea as IsADS: the clip a sprint-end transition
+		// replaces starts on the frame the sprint state has already dropped.
+		if (graceMs > 0) {
+			const int64_t since = MsSincePlayerSprint();
+			if (since >= 0 && since <= graceMs) return true;
+		}
+		return false;
+	}
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor) return false;
 	return (actor->moveMode & 0x100) != 0;
@@ -249,7 +275,7 @@ bool IsInAirCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenera
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor) return false;
-	return actor->flyState != 0;
+	return actor->flyState != 0 || actor->IsJumping();
 }
 
 // DLL-created keywords (F4Parkour's GetOrCreateKeyword and the like) can
@@ -377,22 +403,11 @@ bool LevelCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerato
 	if (actor->GetGraphVariableImplInt(kLevelVar, intLevel) && intLevel > 0) {
 		return CompareValues(static_cast<float>(intLevel), comparison, numericValue.GetValue(a_refr));
 	}
-	// Fallback: use NPC base's level field via GetBaseActorValue if an AV exists
-	// In FO4, player level is typically stored at TESNPC::actorData.level (uint16)
-	// Access via raw offset from base form: TESNPC base form + ~0x1A0 (level uint16)
-	// For now, read from the base form's actorData
-	auto* base = a_refr->data.objectReference;
-	if (base && base->GetFormType() == RE::ENUM_FORM_ID::kNPC_) {
-		// TESNPC's ACTOR_BASE_DATA contains level at offset 0x06 within the struct
-		// TESActorBaseData starts around TESNPC+0x160 in FO4 x64
-		// actorData is at TESActorBaseData+0x08, level at actorData+0x06
-		// Total approximate: base+0x168 (may vary slightly)
-		// Safer to just read as best effort
-		auto* npcBytes = reinterpret_cast<uint8_t*>(base);
-		uint16_t rawLevel = *reinterpret_cast<uint16_t*>(npcBytes + 0x16E);
-		if (rawLevel > 0 && rawLevel < 1000) {
-			return CompareValues(static_cast<float>(rawLevel), comparison, numericValue.GetValue(a_refr));
-		}
+	// Fallback: the engine's own level query. It handles the player and
+	// PC-level-mult NPCs, whose base record stores a multiplier, not a level.
+	const auto level = actor->GetLevel();
+	if (level > 0) {
+		return CompareValues(static_cast<float>(level), comparison, numericValue.GetValue(a_refr));
 	}
 	return false;
 }
@@ -682,17 +697,17 @@ bool IsSneakingCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGen
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor) return false;
-	// moveMode bit pattern for sneaking in FO4: bits 9-10 encode sneak state
-	// 0x200 = sneaking, 0x400 = sneak-running. Check both.
-	return (actor->moveMode & 0x600) != 0 || actor->forceSneak != 0;
+	// The engine's own query. The old moveMode mask (0x600) included the
+	// swim bit 0x400 and read false for a crouched player in game.
+	return actor->IsSneaking() || actor->forceSneak != 0;
 }
 
 bool CurrentWeatherCondition::EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!form.cachedForm) return false;
-	// TES::GetSingleton() or Sky equivalent needed for FO4
-	// TODO: needs Sky singleton access — stub for now
-	return false;
+	auto* sky = RE::Sky::GetSingleton();
+	if (!sky || !sky->currentWeather) return false;
+	return sky->currentWeather->GetFormID() == form.cachedForm->GetFormID();
 }
 
 void CurrentWeatherCondition::InitializeImpl(const nlohmann::json& a_json)
@@ -710,9 +725,20 @@ namespace
 {
 	// kSighted covers holding aim, kFireSighted covers firing while aimed —
 	// the same pair MagnaScopes and FPInertia key their aim logic on.
+	// ActorState::gunState is a 4-bit field of a signed enum, so kFireSighted
+	// (8) reads back as -8 and never equals the enumerator. Measured in game
+	// 2026-12-13: the raw read was 4294967288 on the frame of an aimed shot,
+	// which made IsADS, IsFiring and IsAttacking all false for an aimed shot.
+	// Always compare the low four bits.
+	std::uint32_t GunStateBits(RE::GUN_STATE a_state)
+	{
+		return static_cast<std::uint32_t>(a_state) & 0xFu;
+	}
+
 	bool IsSightedGunState(RE::GUN_STATE a_state)
 	{
-		return a_state == RE::GUN_STATE::kSighted || a_state == RE::GUN_STATE::kFireSighted;
+		const auto gs = GunStateBits(a_state);
+		return gs == static_cast<std::uint32_t>(RE::GUN_STATE::kSighted) || gs == static_cast<std::uint32_t>(RE::GUN_STATE::kFireSighted);
 	}
 
 	int64_t SteadyNowMs()
@@ -724,6 +750,8 @@ namespace
 	// Last moment the PLAYER was in a sighted gun state, stamped every frame
 	// by ConditionTracking::TickPlayerAimState. -1 until first sighted frame.
 	std::atomic<int64_t> s_lastPlayerSightedMs{ -1 };
+	// Same for the player sprinting, for IsSprinting's grace window.
+	std::atomic<int64_t> s_lastPlayerSprintMs{ -1 };
 }
 
 namespace ConditionTracking
@@ -733,6 +761,9 @@ namespace ConditionTracking
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		if (player && IsSightedGunState(player->gunState)) {
 			s_lastPlayerSightedMs.store(SteadyNowMs(), std::memory_order_relaxed);
+		}
+		if (player && player->DoGetSprinting()) {
+			s_lastPlayerSprintMs.store(SteadyNowMs(), std::memory_order_relaxed);
 		}
 	}
 }
@@ -754,6 +785,41 @@ bool IsADSCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerato
 		if (last >= 0 && SteadyNowMs() - last <= graceMs) return true;
 	}
 	return false;
+}
+
+static int64_t MsSincePlayerSprint()
+{
+	const int64_t last = s_lastPlayerSprintMs.load(std::memory_order_relaxed);
+	return last < 0 ? -1 : SteadyNowMs() - last;
+}
+
+std::string IsSprintingCondition::GetParameterString() const
+{
+	return graceMs > 0 ? std::format("grace {}ms", graceMs) : "";
+}
+
+void IsSprintingCondition::DrawEditWidgets(bool& a_dirty)
+{
+	int grace = graceMs;
+	if (ImGui::SliderInt(UICommon::T("Grace window (ms)##sprint"), &grace, 0, 2000)) {
+		graceMs = grace;
+		a_dirty = true;
+	}
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip(UICommon::T(
+			"Keeps the condition true this long after the sprint ends (player only).\n"
+			"Use about 150-300ms on the clip the game starts when a sprint ends\n"
+			"to play a sprint-end transition. 0 = current sprint state only."));
+}
+
+void IsSprintingCondition::InitializeImpl(const nlohmann::json& a_json)
+{
+	if (a_json.contains("graceMs")) graceMs = a_json["graceMs"].get<int32_t>();
+}
+
+void IsSprintingCondition::SerializeImpl(nlohmann::json& a_json) const
+{
+	if (graceMs > 0) a_json["graceMs"] = graceMs;
 }
 
 std::string IsADSCondition::GetParameterString() const
@@ -1085,13 +1151,132 @@ bool IsChildCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenera
 	return a_refr && a_refr->IsChild();
 }
 
+namespace
+{
+	// Actor::niFlags (Actor+0x2D0) bits. Read from the game's own condition
+	// functions in the console function table: GetPlayerTeammate tests bit 26
+	// and IsGuard tests bit 30, on both the OG and NG executables.
+	constexpr std::uint32_t kActorNiFlag_PlayerTeammate = 1u << 26;
+	constexpr std::uint32_t kActorNiFlag_Guard = 1u << 30;
+
+	// CurrentCompanionFaction [FACT:00023C01] in Fallout4.esm. Companion base
+	// records list it at rank -1 (not a member); the follower scripts raise
+	// the rank to 0 while the companion travels with the player.
+	constexpr std::uint32_t kCurrentCompanionFactionID = 0x023C01;
+
+	// Resolved on first use and retried while null, never at static init:
+	// forms do not exist until the game data has loaded. The racy write is
+	// benign, every thread writes the same pointer.
+	RE::TESFaction* GetCurrentCompanionFaction()
+	{
+		static std::atomic<RE::TESFaction*> s_cached{ nullptr };
+		auto* faction = s_cached.load(std::memory_order_relaxed);
+		if (faction) return faction;
+		auto* form = Utils::LookupForm(kCurrentCompanionFactionID, "Fallout4.esm");
+		faction = form ? form->As<RE::TESFaction>() : nullptr;
+		if (faction) s_cached.store(faction, std::memory_order_relaxed);
+		return faction;
+	}
+
+	// Faction rank the way FactionRank reads it: runtime changes on the
+	// reference (ExtraFactionChanges) win over the base NPC's faction list.
+	// Returns false when the faction is in neither list.
+	bool FindFactionRank(RE::TESObjectREFR* a_refr, const RE::TESFaction* a_faction, std::int32_t& a_rank)
+	{
+		if (!a_refr || !a_faction) return false;
+		bool found = false;
+		if (auto* extraList = a_refr->extraList.get()) {
+			if (auto* changes = extraList->GetByType<RE::ExtraFactionChanges>()) {
+				for (const auto& entry : changes->factionChanges) {
+					if (entry.faction == a_faction) {
+						a_rank = static_cast<std::int32_t>(entry.rank);
+						found = true;
+					}
+				}
+			}
+		}
+		if (found) return true;
+		auto* base = a_refr->data.objectReference;
+		if (base && base->GetFormType() == RE::ENUM_FORM_ID::kNPC_) {
+			for (const auto& entry : static_cast<RE::TESNPC*>(base)->factions) {
+				if (entry.faction == a_faction) {
+					a_rank = static_cast<std::int32_t>(entry.rank);
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+}
+
+namespace ConditionProbes
+{
+	bool HasTeammateFlag(const RE::Actor* a_actor)
+	{
+		return a_actor && (a_actor->niFlags.flags & kActorNiFlag_PlayerTeammate) != 0;
+	}
+
+	bool HasGuardFlag(const RE::Actor* a_actor)
+	{
+		return a_actor && (a_actor->niFlags.flags & kActorNiFlag_Guard) != 0;
+	}
+
+	bool IsCurrentCompanion(RE::Actor* a_actor)
+	{
+		if (!a_actor) return false;
+		std::int32_t rank = -1;
+		return FindFactionRank(a_actor, GetCurrentCompanionFaction(), rank) && rank >= 0;
+	}
+
+	float GetFallDistance(RE::Actor* a_actor)
+	{
+		if (!a_actor || !a_actor->currentProcess || !a_actor->currentProcess->middleHigh) return 0.0f;
+		auto* controller = a_actor->currentProcess->middleHigh->charController.get();
+		if (!controller) return 0.0f;
+		// fallStartHeight is only kept up to date while the controller is in
+		// its in-air state: the engine raises it to the highest Z reached, in
+		// game units (Havok Z times 69.99125).
+		if (controller->context.m_currentState != RE::hknpCharacterState::hknpCharacterStateType::kInAir) return 0.0f;
+		const float drop = controller->fallStartHeight - a_actor->data.location.z;
+		return drop > 0.0f ? drop : 0.0f;
+	}
+
+	bool GetWalkRunSpeeds(RE::Actor* a_actor, float& a_walk, float& a_run)
+	{
+		if (!a_actor) return false;
+		RE::Movement::MaxSpeeds speeds{};
+		if (!a_actor->DoGetCurrentMaxSpeeds(speeds)) return false;
+		// Row kForward, columns 1 (walk) and 2 (run): the two values the
+		// engine's Actor::IsRunning blends.
+		const auto forward = static_cast<std::size_t>(RE::Movement::SPEED_DIRECTION::kForward);
+		a_walk = speeds.speeds[forward][1];
+		a_run = speeds.speeds[forward][2];
+		return true;
+	}
+
+	bool GetRunThreshold(RE::Actor* a_actor, float& a_threshold)
+	{
+		float walk = 0.0f;
+		float run = 0.0f;
+		if (!GetWalkRunSpeeds(a_actor, walk, run) || run <= 0.0f) return false;
+		// Actor::IsRunning: threshold = walk * (1 - k) + run * k with
+		// k = (0.5 + 1) * 0.5. The first 0.5 is a tunable in the executable
+		// that is read here as its shipped value.
+		constexpr float k = 0.75f;
+		a_threshold = walk * (1.0f - k) + run * k;
+		return true;
+	}
+}
+
 // IsPlayerTeammate
 bool IsPlayerTeammateCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
-	if (!actor || !actor->currentProcess) return false;
-	return actor->currentProcess->escortingPlayer;
+	if (!actor) return false;
+	// Flag OR faction: the flag covers "setplayerteammate 1" and most active
+	// followers, the faction covers companions the follower scripts manage.
+	return ConditionProbes::HasTeammateFlag(actor) || ConditionProbes::IsCurrentCompanion(actor);
 }
 
 // IsTalking
@@ -1107,7 +1292,7 @@ bool IsAttackingCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGe
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor) return false;
 	if (actor->meleeAttackState != 0) return true;
-	auto gs = static_cast<std::uint32_t>(actor->gunState);
+	auto gs = static_cast<std::uint32_t>(actor->gunState) & 0xFu;
 	return gs == 7 || gs == 8; // kFire, kFireSighted
 }
 
@@ -1117,7 +1302,7 @@ bool IsReloadingCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGe
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor) return false;
-	auto gs = static_cast<std::uint32_t>(actor->gunState);
+	auto gs = static_cast<std::uint32_t>(actor->gunState) & 0xFu;
 	return gs == 4;
 }
 
@@ -1127,7 +1312,7 @@ bool IsFiringCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGener
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor) return false;
-	auto gs = static_cast<std::uint32_t>(actor->gunState);
+	auto gs = static_cast<std::uint32_t>(actor->gunState) & 0xFu;
 	return gs == 7 || gs == 8;
 }
 
@@ -1350,8 +1535,14 @@ bool IsRunningCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGene
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor) return false;
-	uint32_t mode = actor->moveMode & 0x3FFF;
-	return mode == 5 || mode == 6;
+	// No moveMode bits: their Fallout 4 layout is not known. Everything here
+	// is a typed read or an IMovementState virtual.
+	if (actor->flyState != 0 || actor->IsJumping() || actor->IsSwimming()) return false;
+	// The engine's own sprint query (console function IsSprinting).
+	if (actor->DoGetSprinting()) return false;
+	float threshold = 0.0f;
+	if (!ConditionProbes::GetRunThreshold(actor, threshold)) return false;
+	return actor->DoGetMovementSpeed() >= threshold;
 }
 
 // IsInInterior
@@ -1392,9 +1583,10 @@ void IsParentCellCondition::SerializeImpl(nlohmann::json& a_json) const { form.S
 bool IsInLocationCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!a_refr || !form.cachedForm) return false;
-	auto* player = a_refr->As<RE::PlayerCharacter>();
-	if (player && player->currentLocation) {
-		return player->currentLocation->GetFormID() == form.cachedForm->GetFormID();
+	// The reference's current location or any of its parent locations
+	int guard = 0;
+	for (auto* loc = a_refr->GetCurrentLocation(); loc && guard < 32; loc = loc->parentLoc, ++guard) {
+		if (loc->GetFormID() == form.cachedForm->GetFormID()) return true;
 	}
 	return false;
 }
@@ -1421,19 +1613,8 @@ bool HasPerkCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenera
 			}
 		}
 	}
-	// Check runtime-added perks (Perks* at offset 0x420 in Actor)
-	// Perks struct layout: PerkRankData* data at +0x00, uint32_t count at +0x08
-	if (actor->perks) {
-		auto* perksBytes = reinterpret_cast<uint8_t*>(actor->perks);
-		auto* addedPerks = *reinterpret_cast<RE::PerkRankData**>(perksBytes);
-		uint32_t addedCount = *reinterpret_cast<uint32_t*>(perksBytes + 0x08);
-		if (addedPerks && addedCount > 0 && addedCount < 10000) {
-			for (uint32_t i = 0; i < addedCount; ++i) {
-				if (addedPerks[i].perk && addedPerks[i].perk->GetFormID() == perkID) return true;
-			}
-		}
-	}
-	return false;
+	// Runtime-added perks: the engine's own rank query (0 = not owned).
+	return actor->GetPerkRank(perk) > 0;
 }
 
 void HasPerkCondition::InitializeImpl(const nlohmann::json& a_json) { form.Initialize(a_json); form.ResolveForm(); }
@@ -1449,6 +1630,16 @@ bool HasSpellCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGener
 	if (!spell) return false;
 	for (auto* s : actor->addedSpells) {
 		if (s && s->GetFormID() == spell->GetFormID()) return true;
+	}
+	// Spells listed on the base actor record
+	auto* base = a_refr->data.objectReference;
+	if (base && base->GetFormType() == RE::ENUM_FORM_ID::kNPC_) {
+		auto* spellData = static_cast<RE::TESNPC*>(base)->spellData;
+		if (spellData && spellData->spells && spellData->numSpells < 4096) {
+			for (uint32_t i = 0; i < spellData->numSpells; ++i) {
+				if (spellData->spells[i] && spellData->spells[i]->GetFormID() == spell->GetFormID()) return true;
+			}
+		}
 	}
 	return false;
 }
@@ -1555,12 +1746,32 @@ bool FactionRankCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGe
 	if (!actor) return false;
 	auto* faction = factionForm.cachedForm->As<RE::TESFaction>();
 	if (!faction) return false;
-	// Check if actor is in faction and get rank
-	// Actor's faction list is on the base NPC through TESActorBaseData::factions
-	// For now, check via IsInFaction and assume rank >= 0 means membership
 	if (!actor->IsInFaction(faction)) return false;
-	// Without direct rank access, compare rank 0 (member) against threshold
+	// Rank: runtime changes on the reference (ExtraFactionChanges) win over
+	// the base NPC's faction list. A member found in neither reads as rank 0.
 	float rank = 0.0f;
+	bool rankFound = false;
+	if (auto* extraList = a_refr->extraList.get()) {
+		if (auto* changes = extraList->GetByType<RE::ExtraFactionChanges>()) {
+			for (const auto& entry : changes->factionChanges) {
+				if (entry.faction == faction) {
+					rank = static_cast<float>(entry.rank);
+					rankFound = true;
+				}
+			}
+		}
+	}
+	if (!rankFound) {
+		auto* base = a_refr->data.objectReference;
+		if (base && base->GetFormType() == RE::ENUM_FORM_ID::kNPC_) {
+			for (const auto& entry : static_cast<RE::TESNPC*>(base)->factions) {
+				if (entry.faction == faction) {
+					rank = static_cast<float>(entry.rank);
+					break;
+				}
+			}
+		}
+	}
 	return CompareValues(rank, comparison, numericValue.GetValue(a_refr));
 }
 
@@ -1963,9 +2174,7 @@ bool MovementSpeedCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClip
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor || !actor->currentProcess || !actor->currentProcess->middleHigh) return false;
-	// desiredSpeed is at a known offset in MiddleHighProcessData
-	auto* mhBytes = reinterpret_cast<uint8_t*>(actor->currentProcess->middleHigh);
-	float speed = *reinterpret_cast<float*>(mhBytes + 0x1F4); // approximate offset for desiredSpeed
+	float speed = actor->currentProcess->middleHigh->desiredSpeed;
 	return CompareValues(speed, comparison, numericValue.GetValue(a_refr));
 }
 
@@ -1987,8 +2196,7 @@ bool IsSwimmingCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGen
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor) return false;
-	// flyState == 2 indicates swimming in FO4
-	return actor->flyState == 2;
+	return actor->IsSwimming();
 }
 
 // IsOverEncumbered
@@ -2022,9 +2230,9 @@ void LocationHasKeywordCondition::DrawEditWidgets(bool& a_dirty)
 bool LocationHasKeywordCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!a_refr || !LateResolveKeyword(cachedKeyword, editorID, "LocationHasKeyword")) return false;
-	auto* player = a_refr->As<RE::PlayerCharacter>();
-	if (!player || !player->currentLocation) return false;
-	return player->currentLocation->HasKeyword(cachedKeyword, nullptr);
+	auto* loc = a_refr->GetCurrentLocation();
+	if (!loc) return false;
+	return loc->HasKeyword(cachedKeyword, nullptr);
 }
 
 void LocationHasKeywordCondition::InitializeImpl(const nlohmann::json& a_json)
@@ -2044,12 +2252,8 @@ void LocationHasKeywordCondition::SerializeImpl(nlohmann::json& a_json) const
 bool LocationClearedCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!a_refr) return false;
-	auto* player = a_refr->As<RE::PlayerCharacter>();
-	if (!player || !player->currentLocation) return false;
-	// BGSLocation::cleared is a bool at a known offset
-	auto* locBytes = reinterpret_cast<uint8_t*>(player->currentLocation);
-	// cleared flag in BGSLocation - approximate offset 0x48 in FO4
-	return *reinterpret_cast<bool*>(locBytes + 0x48);
+	auto* loc = a_refr->GetCurrentLocation();
+	return loc && loc->cleared;
 }
 
 // ===== Priority 3 Conditions =====
@@ -2090,15 +2294,12 @@ bool CurrentFurnitureCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbC
 	if (!actor || !actor->currentProcess || !actor->currentProcess->middleHigh) return false;
 	// occupiedFurniture is an ObjectRefHandle in MiddleHighProcessData
 	auto* mh = actor->currentProcess->middleHigh;
-	auto* mhBytes = reinterpret_cast<uint8_t*>(mh);
-	// occupiedFurniture handle is at approximate offset in MiddleHighProcessData
-	// If form is specified, compare. If not, just check if any furniture is occupied.
-	if (!form.cachedForm) {
-		// Any furniture occupied
-		auto handle = *reinterpret_cast<uint32_t*>(mhBytes + 0x3C0);
-		return handle != 0;
-	}
-	return false;
+	// If form is specified, compare its base object. If not, just check if any furniture is occupied.
+	auto furniture = mh->occupiedFurniture.get();
+	if (!furniture) return false;
+	if (!form.cachedForm) return true;
+	auto* furnBase = furniture->data.objectReference;
+	return furnBase && furnBase->GetFormID() == form.cachedForm->GetFormID();
 }
 
 void CurrentFurnitureCondition::InitializeImpl(const nlohmann::json& a_json) { form.Initialize(a_json); form.ResolveForm(); }
@@ -2177,12 +2378,7 @@ bool IsUniqueCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGener
 	if (!a_refr) return false;
 	auto* base = a_refr->data.objectReference;
 	if (!base || base->GetFormType() != RE::ENUM_FORM_ID::kNPC_) return false;
-	// Unique flag is bit 5 (0x20) in ACTOR_BASE_DATA::actorBaseFlags
-	// TESActorBaseData is a component of TESNPC, actorBaseFlags at component+0x08
-	// Read using raw offset from the NPC form base (~0x168 for actorBaseFlags in FO4 x64)
-	auto* npcBytes = reinterpret_cast<uint8_t*>(base);
-	uint32_t flags = *reinterpret_cast<uint32_t*>(npcBytes + 0x168);
-	return (flags & 0x20) != 0;
+	return static_cast<RE::TESNPC*>(base)->IsUnique();
 }
 
 // IsSummoned
@@ -2191,9 +2387,7 @@ bool IsSummonedCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGen
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor || !actor->currentProcess || !actor->currentProcess->middleHigh) return false;
-	auto* mhBytes = reinterpret_cast<uint8_t*>(actor->currentProcess->middleHigh);
-	// summonedCreature bool at offset 0x4A1 in MiddleHighProcessData
-	return *reinterpret_cast<bool*>(mhBytes + 0x4A1);
+	return actor->currentProcess->middleHigh->summonedCreature;
 }
 
 // IsGhost - TESActorBaseData::GetIsGhost() virtual
@@ -2202,10 +2396,7 @@ bool IsGhostCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenera
 	if (!a_refr) return false;
 	auto* base = a_refr->data.objectReference;
 	if (!base || base->GetFormType() != RE::ENUM_FORM_ID::kNPC_) return false;
-	// Ghost flag is bit 29 (0x20000000) in actorBaseFlags
-	auto* npcBytes = reinterpret_cast<uint8_t*>(base);
-	uint32_t flags = *reinterpret_cast<uint32_t*>(npcBytes + 0x168);
-	return (flags & 0x20000000) != 0;
+	return static_cast<RE::TESNPC*>(base)->actorData.actorBaseFlags.all(RE::ACTOR_BASE_DATA::Flag::kIsGhost);
 }
 
 // IsGreetingPlayer
@@ -2221,10 +2412,8 @@ bool IsGuardCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenera
 {
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
-	if (!actor || !actor->currentProcess || !actor->currentProcess->middleHigh) return false;
-	auto* mhBytes = reinterpret_cast<uint8_t*>(actor->currentProcess->middleHigh);
-	// hostileGuard bool in MiddleHighProcessData
-	return *reinterpret_cast<bool*>(mhBytes + 0x4A2);
+	// The engine's own guard flag, the bit the console function IsGuard reads.
+	return ConditionProbes::HasGuardFlag(actor);
 }
 
 // Height
@@ -2447,12 +2636,14 @@ bool SubmergeLevelCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClip
 	if (!a_refr) return false;
 	auto* cell = a_refr->GetParentCell();
 	if (!cell) return false;
-	// TESObjectCELL waterHeight is at a known offset
-	auto* cellBytes = reinterpret_cast<uint8_t*>(cell);
-	float waterHeight = *reinterpret_cast<float*>(cellBytes + 0xD0);
-	float actorZ = a_refr->data.location.z;
-	float submerge = waterHeight - actorZ;
-	if (submerge < 0.f) submerge = 0.f;
+	// Depth of the reference origin below the cell's water plane, 0 when the
+	// cell has no water. Exterior cells that inherit the worldspace default
+	// store FLT_MAX here, which is not a usable height, so it also reads as 0.
+	float submerge = 0.f;
+	if (cell->HasWater() && cell->waterHeight < 1.0e30f) {
+		submerge = cell->waterHeight - a_refr->data.location.z;
+		if (!(submerge > 0.f)) submerge = 0.f;
+	}
 	return CompareValues(submerge, comparison, numericValue.GetValue(a_refr));
 }
 
@@ -2469,32 +2660,41 @@ void SubmergeLevelCondition::SerializeImpl(nlohmann::json& a_json) const
 }
 
 // HasMagicEffect
+namespace
+{
+	// Walks the typed active effect list. Conditions can be evaluated off the
+	// main thread while the engine edits this list, so the walk is guarded:
+	// a fault reads as "effect not present" instead of ending the process.
+	// Its own function because __try cannot share a frame with objects that
+	// need unwinding; only raw pointers and integers live here.
+	bool ActiveEffectListHasSetting(const RE::ActiveEffectList* a_list, uint32_t a_targetID)
+	{
+		if (!a_list) return false;
+		__try {
+			const auto& effects = a_list->data;
+			const auto count = effects.size();
+			if (count == 0 || count > 4096) return false;
+			const auto* entries = effects.data();
+			if (!entries) return false;
+			for (uint32_t i = 0; i < count; ++i) {
+				const RE::ActiveEffect* ae = entries[i].get();
+				if (!ae || !ae->effect) continue;
+				const RE::EffectSetting* setting = ae->effect->effectSetting;
+				if (setting && setting->GetFormID() == a_targetID) return true;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
+		}
+		return false;
+	}
+}
+
 bool HasMagicEffectCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!a_refr || !form.cachedForm) return false;
 	auto* actor = a_refr->As<RE::Actor>();
 	if (!actor || !actor->currentProcess || !actor->currentProcess->middleHigh) return false;
-	// ActiveEffectList is at offset in MiddleHighProcessData
-	// ActiveEffectList contains BSTArray<BSTSmartPointer<ActiveEffect>> data
-	// ActiveEffect has effectSetting at a known offset
-	// For now, iterate via the process data's activeEffects member
-	auto* mh = actor->currentProcess->middleHigh;
-	auto* mhBytes = reinterpret_cast<uint8_t*>(mh);
-	// ActiveEffectList at offset 0x238 in MiddleHighProcessData
-	auto* aeList = reinterpret_cast<uint8_t*>(mhBytes + 0x238);
-	// BSTArray<BSTSmartPointer<ActiveEffect>> at offset 0 in ActiveEffectList
-	auto* arrData = *reinterpret_cast<void***>(aeList);
-	int32_t arrSize = *reinterpret_cast<int32_t*>(aeList + 0x08);
-	if (!arrData || arrSize <= 0) return false;
-	uint32_t targetID = form.cachedForm->GetFormID();
-	for (int32_t i = 0; i < arrSize; ++i) {
-		auto* aePtr = reinterpret_cast<uint8_t*>(arrData[i]);
-		if (!aePtr || reinterpret_cast<uintptr_t>(aePtr) < 0x10000) continue;
-		// ActiveEffect: effectSetting* is typically at offset +0x10 or +0x18
-		auto* effectSetting = *reinterpret_cast<RE::TESForm**>(aePtr + 0x18);
-		if (effectSetting && effectSetting->GetFormID() == targetID) return true;
-	}
-	return false;
+	return ActiveEffectListHasSetting(&actor->currentProcess->middleHigh->activeEffects, form.cachedForm->GetFormID());
 }
 
 void HasMagicEffectCondition::InitializeImpl(const nlohmann::json& a_json) { form.Initialize(a_json); form.ResolveForm(); }
@@ -2560,15 +2760,14 @@ void IsWornHasKeywordCondition::SerializeImpl(nlohmann::json& a_json) const
 	a_json["editorID"] = editorID;
 }
 
-// IsDoingFavor - checks if actor is doing a favor for the player
-bool IsDoingFavorCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
+// IsDoingFavor - retired, see Conditions.h. One log line per session, the
+// first time a config that still names it is parsed.
+void IsDoingFavorCondition::InitializeImpl(const nlohmann::json&)
 {
-	if (!a_refr) return false;
-	auto* actor = a_refr->As<RE::Actor>();
-	if (!actor || !actor->currentProcess || !actor->currentProcess->middleHigh) return false;
-	// MiddleHighProcessData has a bDoingFavor flag
-	auto* mhBytes = reinterpret_cast<uint8_t*>(actor->currentProcess->middleHigh);
-	return *reinterpret_cast<bool*>(mhBytes + 0x4A3);
+	static std::atomic<bool> s_logged{ false };
+	if (!s_logged.exchange(true)) {
+		logger::warn("[OAR] Condition 'IsDoingFavor' is retired and always evaluates false. Remove it from your configs.");
+	}
 }
 
 // IdleTime - time since actor last moved (uses packageIdleTimer)
@@ -2637,7 +2836,8 @@ bool CurrentTargetAngleCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hk
 	auto& tgtPos = targetPtr->data.location;
 	float dx = tgtPos.x - myPos.x;
 	float dy = tgtPos.y - myPos.y;
-	float angleToTarget = std::atan2(dy, dx) * (180.f / 3.14159265f);
+	// Heading is clockwise from +Y, so the bearing is atan2(dx, dy)
+	float angleToTarget = std::atan2(dx, dy) * (180.f / 3.14159265f);
 	float myHeading = a_refr->data.angle.z * (180.f / 3.14159265f);
 	float diff = angleToTarget - myHeading;
 	while (diff > 180.f) diff -= 360.f;
@@ -2658,7 +2858,7 @@ void CurrentTargetAngleCondition::SerializeImpl(nlohmann::json& a_json) const
 	numericValue.Serialize(a_json["numericValue"]);
 }
 
-// FallDistance - compare vertical velocity * time or just fall distance graph var
+// FallDistance - drop in game units since the highest point of the current fall
 std::string FallDistanceCondition::GetParameterString() const
 {
 	return std::format("fall {} {:.0f}", ComparisonOpToString(comparison), numericValue.staticValue);
@@ -2678,9 +2878,7 @@ void FallDistanceCondition::DrawEditWidgets(bool& a_dirty)
 bool FallDistanceCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!a_refr) return false;
-	float fallDist = 0.f;
-	static const RE::BSFixedString kVarName("fFallDistance");
-	a_refr->GetGraphVariableImplFloat(kVarName, fallDist);
+	const float fallDist = ConditionProbes::GetFallDistance(a_refr->As<RE::Actor>());
 	return CompareValues(fallDist, comparison, numericValue.GetValue(a_refr));
 }
 
@@ -2714,11 +2912,7 @@ bool IsQuestStageDoneCondition::EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGene
 	if (!questForm.cachedForm) return false;
 	auto* quest = questForm.cachedForm->As<RE::TESQuest>();
 	if (!quest) return false;
-	// TESQuest::GetCurrentStageID is at a known offset in the quest
-	auto* questBytes = reinterpret_cast<uint8_t*>(quest);
-	// currentStage is a uint16_t at offset 0x3C in TESQuest (FO4)
-	uint16_t currentStage = *reinterpret_cast<uint16_t*>(questBytes + 0x3C);
-	return currentStage >= static_cast<uint16_t>(stage);
+	return quest->currentStage >= static_cast<uint16_t>(stage);
 }
 
 void IsQuestStageDoneCondition::InitializeImpl(const nlohmann::json& a_json)
@@ -2736,17 +2930,26 @@ void IsQuestStageDoneCondition::SerializeImpl(nlohmann::json& a_json) const
 
 // ===== Animation Time Conditions =====
 
-static float GetAnimDuration(RE::hkbClipGenerator* a_clipGen)
+// Duration the clip-time conditions measure against. When the submod being
+// evaluated ships its own file for this clip, that file's length is used
+// whether or not it is installed yet: a rule such as "remaining > 0.05"
+// then means the same thing before the swap, during it and after release.
+// Reading the slot alone made the rule see the vanilla clip before the swap
+// (a 1.83 s transition with "remaining > 1.0" never installed on a 0.6 s
+// sprint loop, 2026-12-13). Without a submod, or when it ships no file for
+// the clip, it is the animation in the slot, as before.
+static float GetAnimDuration(RE::hkbClipGenerator* a_clipGen, const SubMod* a_subMod)
 {
 	if (!a_clipGen) return 0.0f;
+	if (float own = 0.0f; a_subMod && GetSubModReplacementDuration(a_clipGen, a_subMod, own)) return own;
 	auto* anim = a_clipGen->GetAnimation();
 	return anim ? anim->duration : 0.0f;
 }
 
-bool AnimTimeRemainingCondition::EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGenerator* a_clipGen, const SubMod*) const
+bool AnimTimeRemainingCondition::EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGenerator* a_clipGen, const SubMod* a_parentSubMod) const
 {
 	if (!a_clipGen) return false;
-	float duration = GetAnimDuration(a_clipGen);
+	float duration = GetAnimDuration(a_clipGen, a_parentSubMod);
 	if (duration <= 0.0f) return false;
 	float localTime = a_clipGen->GetLocalTime();
 	float remaining = duration - localTime;
@@ -2818,10 +3021,10 @@ void AnimTimeElapsedCondition::SerializeImpl(nlohmann::json& a_json) const
 	nlohmann::json nv; numericValue.Serialize(nv); a_json["numericValue"] = nv;
 }
 
-bool AnimProgressCondition::EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGenerator* a_clipGen, const SubMod*) const
+bool AnimProgressCondition::EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGenerator* a_clipGen, const SubMod* a_parentSubMod) const
 {
 	if (!a_clipGen) return false;
-	float duration = GetAnimDuration(a_clipGen);
+	float duration = GetAnimDuration(a_clipGen, a_parentSubMod);
 	if (duration <= 0.0f) return false;
 	float progress = a_clipGen->GetLocalTime() / duration;
 	float compareVal = numericValue.GetValue(nullptr);
@@ -3847,7 +4050,8 @@ void RegisterAllConditions()
 	factory->Register("HasMagicEffect", [] { return std::make_unique<HasMagicEffectCondition>(); });
 	factory->Register("IsWorn", [] { return std::make_unique<IsWornCondition>(); });
 	factory->Register("IsWornHasKeyword", [] { return std::make_unique<IsWornHasKeywordCondition>(); });
-	factory->Register("IsDoingFavor", [] { return std::make_unique<IsDoingFavorCondition>(); });
+	// Retired: parse-only, hidden from the editor, always false.
+	factory->RegisterHidden("IsDoingFavor", [] { return std::make_unique<IsDoingFavorCondition>(); });
 	factory->Register("IdleTime", [] { return std::make_unique<IdleTimeCondition>(); });
 	factory->Register("CurrentTargetAngle", [] { return std::make_unique<CurrentTargetAngleCondition>(); });
 	factory->Register("FallDistance", [] { return std::make_unique<FallDistanceCondition>(); });

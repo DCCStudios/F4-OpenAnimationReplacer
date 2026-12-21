@@ -195,7 +195,22 @@ public:
 	// True when a_vtbl is one of the vtables captured from live game animations.
 	// Anything OAR hands to the engine or samples itself must pass this.
 	bool IsKnownGameVtable(uintptr_t a_vtbl) const;
+	// Duration in seconds of the file a_owner (a SubMod) ships for a_suffix.
+	// Exact owner only: unlike the lookups above it never falls back to another
+	// submod's file. False when that submod has no cached file for the suffix.
+	bool GetOwnerDuration(const std::string& a_suffix, const void* a_owner, float& a_outDuration) const;
 	size_t GetCacheSize() const;
+	// UI: which of a_owner's cached replacement files carry root motion that
+	// "Preserve Extracted Motion" can keep (a packfile-identified
+	// hkaDefaultAnimatedReferenceFrame). a_outPaths receives their file paths,
+	// lowercased with backslashes; a_outTotal the number of a_owner's files.
+	void CollectRootMotionFiles(const void* a_owner, std::vector<std::string>& a_outPaths,
+		size_t& a_outTotal) const;
+	// True when a_replacementPath (a submod's relative path) names one of the
+	// files CollectRootMotionFiles returned. The cache stores an absolute or
+	// Data-relative path, so the two are matched on their common tail.
+	static bool RootMotionListHas(const std::vector<std::string>& a_paths,
+		const std::string& a_replacementPath);
 	bool IsOurReplacement(RE::hkaAnimation* a_anim) const;
 	RE::hkaAnimation* GetOriginalFromReplacement(RE::hkaAnimation* a_replacement) const;
 	// Return the exact game animation replaced by a RETIRED clone. Unlike

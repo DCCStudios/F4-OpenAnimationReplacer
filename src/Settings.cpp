@@ -40,6 +40,7 @@ void Settings::Load()
 	bSeparateArchiveMods          = getB("General", "bSeparateArchiveMods", bSeparateArchiveMods);
 	iAutoReloadMode               = std::clamp(getI("General", "iAutoReloadMode", iAutoReloadMode), 0, 2);
 	bPlayDryFireSound             = getB("General", "bPlayDryFireSound", bPlayDryFireSound);
+	bKeepContactsDuringBlends   = getB("General", "bKeepContactsDuringBlends", bKeepContactsDuringBlends);
 
 	iToggleKey   = static_cast<std::uint32_t>(defaults.GetLongValue("UI", "iToggleKey", static_cast<long>(iToggleKey)));
 	bRequireShift = getB("UI", "bRequireShift", bRequireShift);
@@ -133,6 +134,7 @@ void Settings::Save()
 	setB("General", "bSeparateArchiveMods", bSeparateArchiveMods);
 	setI("General", "iAutoReloadMode", iAutoReloadMode);
 	setB("General", "bPlayDryFireSound", bPlayDryFireSound);
+	setB("General", "bKeepContactsDuringBlends", bKeepContactsDuringBlends);
 
 	setI("UI", "iToggleKey", static_cast<int>(iToggleKey));
 	setB("UI", "bRequireShift", bRequireShift);

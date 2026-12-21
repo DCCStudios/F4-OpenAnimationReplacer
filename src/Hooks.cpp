@@ -25,6 +25,16 @@ namespace ConditionTracking
 {
 	void TickPlayerAimState();
 }
+// Defined in API/OpenAnimationReplacerAPI.cpp (test-tool recording).
+static void FillPlayerEventNameCache();
+namespace OARTestExports
+{
+	void TickConditionRecorder();
+	// Probe for the recorder: an animation event seen this tick. a_prefix marks
+	// the direction ("" = sent by the graph, ">" = sent to the graph). One
+	// atomic read when no recording runs.
+	void NoteAnimEvent(const char* a_prefix, const char* a_name);
+}
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -461,6 +471,53 @@ static void ClearIdleStopSuppressionState()
 }
 
 void SetGameFullyLoaded(bool a_loaded) { s_gameFullyLoaded.store(a_loaded); }
+static std::atomic<bool> s_saveLoadInProgress{ false };
+void SetSaveLoadInProgress(bool a_inProgress) { s_saveLoadInProgress.store(a_inProgress); }
+
+// F4SE sends kNewGame or kPostLoadGame for a new game or a save load, and
+// every replacement hook waits on s_gameFullyLoaded, which only those two
+// handlers set. Console "coc <cell>" from the main menu enters the world
+// with neither message, so OAR stayed pass-through for the whole session.
+// This runs once per tick while the flag is clear: after the player has had
+// a cell and loaded 3D with no main or loading menu for kStableTicks ticks
+// in a row, it queues the normal setup on the main thread.
+static void DetectWorldEnteredWithoutLoadMessage()
+{
+	constexpr int kStableTicks = 60;
+	static int s_stableTicks = 0;
+	static std::atomic<bool> s_queued{ false };
+
+	if (s_gameFullyLoaded.load() || s_saveLoadInProgress.load()) {
+		s_stableTicks = 0;
+		s_queued.store(false);
+		return;
+	}
+	if (s_queued.load()) return;
+
+	static const RE::BSFixedString kMainMenu("MainMenu");
+	static const RE::BSFixedString kLoadingMenu("LoadingMenu");
+	auto* ui = RE::UI::GetSingleton();
+	auto* player = RE::PlayerCharacter::GetSingleton();
+	const bool inWorld = ui && player && player->parentCell && player->Get3D(false) &&
+		!ui->GetMenuOpen(kMainMenu) && !ui->GetMenuOpen(kLoadingMenu);
+	if (!inWorld) {
+		s_stableTicks = 0;
+		return;
+	}
+	if (++s_stableTicks < kStableTicks) return;
+	s_stableTicks = 0;
+
+	if (const auto* tasks = F4SE::GetTaskInterface()) {
+		s_queued.store(true);
+		tasks->AddTask([]() {
+			// Re-check on the main thread: a load may have started meanwhile.
+			if (!s_gameFullyLoaded.load() && !s_saveLoadInProgress.load()) {
+				OAR_OnWorldEnteredWithoutLoadMessage();
+			}
+			s_queued.store(false);
+		});
+	}
+}
 void SetHasActiveReplacements(bool a_has) { s_hasActiveReplacements.store(a_has); }
 bool HasActiveReplacements() { return s_hasActiveReplacements.load(); }
 
@@ -911,8 +968,331 @@ struct PlayOnceDecision
 static std::shared_mutex s_playOnceDecisionMutex;
 static std::unordered_map<RE::hkbClipGenerator*, PlayOnceDecision> s_playOnceDecision;
 
+// ===== One-shot submods ("oneShot": true) =====
+// Per clip generator, for one play-through (Activate to Deactivate):
+//   - installed: the one-shot submod currently installed on the clip, recorded
+//     at the install sites in the Update hook.
+//   - spent: one-shot submods that were installed on this clip and then left
+//     it (own animation ended, conditions failed, another submod took over).
+//     A spent submod is refused by ClaimSkeletonAllowed until the next
+//     Activate of this clip generator.
+// The stored SubMod pointers are compared only, never dereferenced: a config
+// reload frees every SubMod, and the reload path clears this map.
+// An entry exists only for clips that had a one-shot submod installed, so with
+// no "oneShot" submod in play the count stays 0 and every helper returns on
+// the atomic check alone.
+struct OneShotClipState
+{
+	const SubMod* installed{ nullptr };
+	float lastLocalTime{ -1.f };  // local time at the previous Update while installed, -1 = none yet
+	float lastStep{ 0.f };        // last positive advance of local time between two Updates, 0 = none yet
+	std::vector<const SubMod*> spent;
+};
+static std::shared_mutex s_oneShotMutex;
+static std::unordered_map<RE::hkbClipGenerator*, OneShotClipState> s_oneShotState;
+static std::atomic<int> s_oneShotStateCount{ 0 };
+
+// One-shot submods bound to a behavior graph event. The game restarts the
+// sighted idle after each shot fired while aiming, so "once per start of the
+// clip" let an aim-in transition replay after every shot. The graph marks the
+// real edges itself: sightedStateEnter and sightedStateExit once per aim,
+// SprintStart and SprintStop once per sprint, nothing for a clip that merely
+// restarts (all measured 2026-12-13). Two forms:
+//   until event: available, spent once it has played, free when the event comes
+//   after event: spent until the event comes, then plays once
+// Both compare a logical clock: when the event last arrived against when the
+// submod last played. OAR only hears the PLAYER's graph events (the sink is
+// registered on the player's graphs), so on other actors the event is ignored
+// and the submod is an ordinary one-shot.
+static std::atomic<uint64_t> s_oneShotClock{ 0 };
+// Game seconds, summed from the engine's scaled frame delta each tick, so an
+// expiry follows slow motion and pauses instead of the wall clock.
+static std::atomic<float> s_oneShotGameSeconds{ 0.0f };
+static std::unordered_map<std::string, float> s_oneShotEventSeconds;       // lowercased event -> game seconds; s_oneShotMutex
+static std::unordered_map<std::string, uint64_t> s_oneShotEventAt;        // lowercased event -> clock; s_oneShotMutex
+static std::unordered_map<const SubMod*, uint64_t> s_oneShotPlayedAt;      // submod -> clock; s_oneShotMutex
+// One play of an event-bound one-shot, shared by every generator it lands on.
+// On a stop dead out of a sprint the game blends run to idle over about 46
+// frames through three run generators (two of them started part-way into the
+// run cycle at 0.5x and 0.2x speed) and the idle; a random idle variant can
+// start 30 frames in. With one generator owning the play the others showed
+// vanilla, so the transition faded in late (measured 2026-12-14). Generators
+// that start while the play runs join it, and their local time follows the
+// play's clock, so every copy shows the same frame.
+struct OneShotGroup
+{
+	float start{ -1.f };          // game seconds at the first install, -1 = none
+	float duration{ 0.f };        // replacement length, 0 until the first install's first update
+	uint64_t eventAt{ 0 };        // event clock value that armed this play
+	const void* leader{ nullptr };  // generator that started the play; compared only
+};
+static std::unordered_map<const SubMod*, OneShotGroup> s_oneShotGroup;  // s_oneShotMutex
+
+static std::string OneShotLower(std::string a_text);
+
+// Caller holds s_oneShotMutex. Clock of a_subMod's cancel event, 0 when it has
+// none or the event has not arrived.
+static uint64_t OneShotCancelAtLocked(const SubMod* a_subMod)
+{
+	if (a_subMod->GetOneShotCancelEvent().empty()) return 0;
+	auto it = s_oneShotEventAt.find(OneShotLower(a_subMod->GetOneShotCancelEvent()));
+	return it != s_oneShotEventAt.end() ? it->second : 0;
+}
+
+// Caller holds s_oneShotMutex. True when the cancel event arrived after
+// a_subMod's last play started: that play is over for every copy.
+static bool OneShotCancelledLocked(const SubMod* a_subMod)
+{
+	const uint64_t cancel = OneShotCancelAtLocked(a_subMod);
+	if (cancel == 0) return false;
+	auto it = s_oneShotPlayedAt.find(a_subMod);
+	return it != s_oneShotPlayedAt.end() && cancel > it->second;
+}
+
+// Caller holds s_oneShotMutex. Play time at which a_subMod's current play
+// froze, or -1 when its hold event has not arrived since the play started.
+// a_heldFor receives the game seconds since the hold.
+static float OneShotHoldTimeLocked(const SubMod* a_subMod, float a_now, float& a_heldFor)
+{
+	a_heldFor = 0.f;
+	if (a_subMod->GetOneShotHoldEvent().empty()) return -1.f;
+	const std::string lower = OneShotLower(a_subMod->GetOneShotHoldEvent());
+	auto at = s_oneShotEventAt.find(lower);
+	auto played = s_oneShotPlayedAt.find(a_subMod);
+	if (at == s_oneShotEventAt.end() || played == s_oneShotPlayedAt.end() || at->second <= played->second) return -1.f;
+	// A new arming event after the hold (sprinting again during the fade) ends
+	// the hold: the game may reuse this generator for the new play.
+	if (!a_subMod->GetOneShotResetEvent().empty()) {
+		if (auto arm = s_oneShotEventAt.find(OneShotLower(a_subMod->GetOneShotResetEvent())); arm != s_oneShotEventAt.end() && arm->second > at->second) return -1.f;
+	}
+	auto group = s_oneShotGroup.find(a_subMod);
+	auto secs = s_oneShotEventSeconds.find(lower);
+	if (group == s_oneShotGroup.end() || group->second.start < 0.f || secs == s_oneShotEventSeconds.end()) return -1.f;
+	a_heldFor = a_now - secs->second;
+	return (std::max)(0.f, secs->second - group->second.start);
+}
+
+// Caller holds s_oneShotMutex. True while a_subMod's play for the current
+// arming (a_eventAt) is still running at game time a_now.
+static bool OneShotGroupRunningLocked(const SubMod* a_subMod, uint64_t a_eventAt, float a_now)
+{
+	auto it = s_oneShotGroup.find(a_subMod);
+	if (it == s_oneShotGroup.end() || it->second.start < 0.f || it->second.eventAt != a_eventAt) return false;
+	if (OneShotCancelledLocked(a_subMod)) return false;
+	const float elapsed = a_now - it->second.start;
+	// Duration unknown until the first copy has updated once: allow a short window.
+	const float limit = it->second.duration > 0.f ? it->second.duration - 1.0f / 30.0f : 0.25f;
+	return elapsed >= 0.f && elapsed < limit;
+}
+static bool (*s_oneShotClipIsPlayers)(RE::hkbClipGenerator*) = nullptr;   // set once ResolveClipOwner exists
+
+static std::string OneShotLower(std::string a_text)
+{
+	for (auto& ch : a_text) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+	return a_text;
+}
+
+// An event reached or left the player's graph.
+static void OnOneShotEvent(const char* a_event)
+{
+	if (!a_event || !SubMod::AnyOneShotSubMod().load(std::memory_order_relaxed)) return;
+	std::string lower = OneShotLower(a_event);
+	{
+		auto& reg = SubMod::OneShotEvents();
+		std::shared_lock rl(reg.mutex);
+		if (reg.names.find(lower) == reg.names.end()) return;
+	}
+	std::unique_lock lock(s_oneShotMutex);
+	s_oneShotEventSeconds[lower] = s_oneShotGameSeconds.load(std::memory_order_relaxed);
+	s_oneShotEventAt[std::move(lower)] = s_oneShotClock.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+// True when a_subMod (live pointer) is bound to an event and that binding
+// forbids choosing it for a_clip right now.
+static bool OneShotEventBlocks(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod)
+{
+	if (!a_subMod || a_subMod->GetOneShotResetEvent().empty()) return false;
+	if (!s_oneShotClipIsPlayers || !s_oneShotClipIsPlayers(a_clip)) return false;
+	const std::string lower = OneShotLower(a_subMod->GetOneShotResetEvent());
+	std::shared_lock lock(s_oneShotMutex);
+	// Still the one installed on this clip: it keeps playing.
+	if (auto it = s_oneShotState.find(a_clip); it != s_oneShotState.end() && it->second.installed == a_subMod) return false;
+	uint64_t played = 0, event = 0;
+	if (auto it = s_oneShotPlayedAt.find(a_subMod); it != s_oneShotPlayedAt.end()) played = it->second;
+	if (auto it = s_oneShotEventAt.find(lower); it != s_oneShotEventAt.end()) event = it->second;
+	// The cancel event counts as a play: it disarms until the event comes again.
+	played = (std::max)(played, OneShotCancelAtLocked(a_subMod));
+	bool available = a_subMod->GetOneShotAfterEvent() ? (event != 0 && event > played) : (played == 0 || event > played);
+	// After-event arming lapses: without this a sprint-to-stand animation
+	// armed by SprintStop played when the player kept running and stopped
+	// 2.5 s later (measured 2026-12-13).
+	if (available && a_subMod->GetOneShotAfterEvent() && a_subMod->GetOneShotExpires() > 0.0f) {
+		float eventSeconds = 0.0f;
+		if (auto it = s_oneShotEventSeconds.find(lower); it != s_oneShotEventSeconds.end()) eventSeconds = it->second;
+		if (s_oneShotGameSeconds.load(std::memory_order_relaxed) - eventSeconds > a_subMod->GetOneShotExpires()) available = false;
+	}
+	// Arm only when the arming event came long enough after another event
+	// (a sprint stop only after a sprint that got past its start).
+	if (available && a_subMod->GetOneShotAfterEvent() && !a_subMod->GetOneShotMinSinceEvent().empty()) {
+		auto armIt = s_oneShotEventSeconds.find(lower);
+		auto prevIt = s_oneShotEventSeconds.find(OneShotLower(a_subMod->GetOneShotMinSinceEvent()));
+		if (armIt != s_oneShotEventSeconds.end() && prevIt != s_oneShotEventSeconds.end() &&
+			armIt->second - prevIt->second < a_subMod->GetOneShotMinSinceSeconds()) {
+			available = false;
+		}
+	}
+	// Already played for this arming, or the arming lapsed, but the play is
+	// still running on another generator: join it.
+	if (!available && OneShotGroupRunningLocked(a_subMod, event, s_oneShotGameSeconds.load(std::memory_order_relaxed))) return false;
+	return !available;
+}
+
+static bool IsOneShotSpent(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod)
+{
+	if (s_oneShotStateCount.load(std::memory_order_relaxed) <= 0) return false;
+	std::shared_lock lock(s_oneShotMutex);
+	auto it = s_oneShotState.find(a_clip);
+	if (it == s_oneShotState.end()) return false;
+	const auto& spent = it->second.spent;
+	return std::find(spent.begin(), spent.end(), a_subMod) != spent.end();
+}
+
+// Called where the Update hook records the clip's active submod. Only
+// one-shot submods reach this.
+static void NoteOneShotInstalled(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod)
+{
+	{
+		// Per-frame re-assert of an unchanged install: nothing to write.
+		std::shared_lock lock(s_oneShotMutex);
+		auto it = s_oneShotState.find(a_clip);
+		if (it != s_oneShotState.end() && it->second.installed == a_subMod) return;
+	}
+	std::unique_lock lock(s_oneShotMutex);
+	auto [it, inserted] = s_oneShotState.try_emplace(a_clip);
+	if (inserted) s_oneShotStateCount.fetch_add(1, std::memory_order_relaxed);
+	auto& st = it->second;
+	if (st.installed == a_subMod) return;
+	// A different one-shot submod was installed here until now: it is spent.
+	if (st.installed &&
+		std::find(st.spent.begin(), st.spent.end(), st.installed) == st.spent.end()) {
+		st.spent.push_back(st.installed);
+	}
+	st.installed = a_subMod;
+	st.lastLocalTime = -1.f; st.lastStep = 0.f;
+	if (a_subMod && !a_subMod->GetOneShotResetEvent().empty()) {
+		uint64_t eventNow = 0;
+		if (auto ev = s_oneShotEventAt.find(OneShotLower(a_subMod->GetOneShotResetEvent())); ev != s_oneShotEventAt.end()) eventNow = ev->second;
+		const float now = s_oneShotGameSeconds.load(std::memory_order_relaxed);
+		if (!OneShotGroupRunningLocked(a_subMod, eventNow, now)) {
+			// A new play: this generator owns it.
+			auto& grp = s_oneShotGroup[a_subMod];
+			grp.start = now;
+			grp.duration = 0.f;
+			grp.eventAt = eventNow;
+			grp.leader = a_clip;
+			s_oneShotPlayedAt[a_subMod] = s_oneShotClock.fetch_add(1, std::memory_order_relaxed) + 1;
+		} else if (auto g = s_oneShotGroup.find(a_subMod); g != s_oneShotGroup.end() && g->second.leader == a_clip) {
+			// The leader is set once, when the play starts. A later install on the
+			// same address is the game reusing that generator object for another
+			// clip (seen 2026-12-15: run generator recycled as wpnidlereadya 16
+			// frames after it ended). Left as leader it would run free from 0
+			// instead of joining the play; drop the leader so every copy follows.
+			g->second.leader = nullptr;
+		}
+	}
+}
+
+// Marks a_subMod spent for this clip's play-through. Creates no entry: a
+// submod that was never recorded as installed here cannot be spent.
+static void MarkOneShotSpent(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod)
+{
+	if (!a_subMod || s_oneShotStateCount.load(std::memory_order_relaxed) <= 0) return;
+	std::unique_lock lock(s_oneShotMutex);
+	auto it = s_oneShotState.find(a_clip);
+	if (it == s_oneShotState.end()) return;
+	auto& st = it->second;
+	if (std::find(st.spent.begin(), st.spent.end(), a_subMod) == st.spent.end()) {
+		st.spent.push_back(a_subMod);
+	}
+	if (st.installed == a_subMod) {
+		st.installed = nullptr;
+		st.lastLocalTime = -1.f; st.lastStep = 0.f;
+	}
+}
+
+// The one-shot submod installed on this clip has just been dropped by the
+// conditions-failed path of the Update hook: it is spent.
+static void MarkInstalledOneShotSpent(RE::hkbClipGenerator* a_clip)
+{
+	if (s_oneShotStateCount.load(std::memory_order_relaxed) <= 0) return;
+	std::unique_lock lock(s_oneShotMutex);
+	auto it = s_oneShotState.find(a_clip);
+	if (it == s_oneShotState.end() || !it->second.installed) return;
+	auto& st = it->second;
+	if (std::find(st.spent.begin(), st.spent.end(), st.installed) == st.spent.end()) {
+		st.spent.push_back(st.installed);
+	}
+	st.installed = nullptr;
+	st.lastLocalTime = -1.f; st.lastStep = 0.f;
+}
+
+// Activate and Deactivate of a clip generator start a new play-through.
+static void ClearOneShotClip(RE::hkbClipGenerator* a_clip)
+{
+	if (s_oneShotStateCount.load(std::memory_order_relaxed) <= 0) return;
+	std::unique_lock lock(s_oneShotMutex);
+	if (s_oneShotState.erase(a_clip) > 0) {
+		s_oneShotStateCount.fetch_sub(1, std::memory_order_relaxed);
+	}
+}
+
+static void ClearAllOneShotState()
+{
+	std::unique_lock lock(s_oneShotMutex);
+	s_oneShotState.clear();
+	s_oneShotStateCount.store(0, std::memory_order_relaxed);
+	s_oneShotPlayedAt.clear();
+	s_oneShotGroup.clear();
+	s_oneShotEventAt.clear();
+	s_oneShotEventSeconds.clear();
+}
+
+// Test export support (OAR_RecordConditionsV1): true while any one-shot submod
+// is spent for this clip generator. The handle is only used as a map key.
+bool IsAnyOneShotSpentOnClip(uintptr_t a_clipHandle)
+{
+	if (s_oneShotStateCount.load(std::memory_order_relaxed) <= 0) return false;
+	std::shared_lock lock(s_oneShotMutex);
+	auto it = s_oneShotState.find(reinterpret_cast<RE::hkbClipGenerator*>(a_clipHandle));
+	return it != s_oneShotState.end() && !it->second.spent.empty();
+}
+
 // Per-frame counter, incremented in HookedActorUpdate. Used for staleness detection.
 static std::atomic<uint64_t> s_currentFrame{ 0 };
+// Frame each clip was last activated. A reused generator can come back with a
+// replacement in its shared binding slot that another generator installed; it
+// never played that replacement, so its release must not fade out of it.
+// Seen 2026-12-16: a run generator reused on MoveStart faded out of the sprint
+// stop's first frame (the sprint pose).
+static std::mutex s_activateFrameMutex;
+static std::unordered_map<RE::hkbClipGenerator*, uint64_t> s_activateFrame;
+static void NoteClipActivated(RE::hkbClipGenerator* a_clip)
+{
+	std::lock_guard lock(s_activateFrameMutex);
+	if (s_activateFrame.size() > 8192) s_activateFrame.clear();  // generators freed without Deactivate
+	s_activateFrame[a_clip] = s_currentFrame.load(std::memory_order_relaxed);
+}
+static void ForgetClipActivated(RE::hkbClipGenerator* a_clip)
+{
+	std::lock_guard lock(s_activateFrameMutex);
+	s_activateFrame.erase(a_clip);
+}
+static bool ClipActivatedRecently(RE::hkbClipGenerator* a_clip)
+{
+	std::lock_guard lock(s_activateFrameMutex);
+	auto it = s_activateFrame.find(a_clip);
+	return it != s_activateFrame.end() && s_currentFrame.load(std::memory_order_relaxed) - it->second <= 2;
+}
 // Wall-clock seconds since plugin init, updated once per HookedActorUpdate.
 // Track filter lifetime decisions use THIS, never frame counts — a frame-count
 // window shrinks in wall time as the framerate rises (300 frames is 5s at
@@ -1247,6 +1627,12 @@ struct FullBodyBlendState {
 	bool blendingIn = false;       // ramping 0→1
 	bool blendingOut = false;      // ramping 1→0
 	bool poseSnapshotValid = false;
+	// Clip time to sample the outgoing replacement at when capturing the
+	// blend-out snapshot, or negative for the clip's current time. Set when a
+	// one-shot releases at its end with restartClipOnRelease: the rewind to 0
+	// happens before the snapshot generate, which would otherwise capture the
+	// transition's FIRST frame and fade from it.
+	float snapshotTime = -1.0f;
 	std::vector<RE::hkQsTransformRaw> poseSnapshot; // frozen pose from the "other" side
 };
 struct ActorClipKey {
@@ -1489,6 +1875,58 @@ static void LerpTransform(RE::hkQsTransformRaw& base, const RE::hkQsTransformRaw
 		base.scale[i] = base.scale[i] * iw + rep.scale[i] * w;
 }
 
+// Same plausibility test as LerpTransform: unit-ish quaternion, scale near 1,
+// bounded translation. Unwritten slots hold heap garbage that passes NaN checks.
+static bool IsPlausiblePoseQs(const RE::hkQsTransformRaw& t)
+{
+	const float ql = QuatDot(t.rotation, t.rotation);
+	if (!std::isfinite(ql) || ql < 0.25f || ql > 4.0f) return false;
+	if (!std::isfinite(t.scale[0]) || std::fabs(t.scale[0]) < 1.0e-2f || std::fabs(t.scale[0]) > 100.0f) return false;
+	for (int i = 0; i < 3; ++i)
+		if (!std::isfinite(t.translation[i]) || std::fabs(t.translation[i]) > 1.0e6f) return false;
+	return true;
+}
+
+// Pose-offset blend (one-shot release). Instead of fading from a frozen pose,
+// which stops all motion on the first blend frame, store the per-bone gap
+// between the outgoing pose and the incoming pose on the release frame, then
+// add a decaying share of that gap on top of the LIVE incoming pose. The
+// incoming clip keeps its own motion (a run loop keeps running) while the gap
+// closes. Offset layout: translation = difference, rotation = snap * inv(live)
+// on the short arc, scale = difference. Implausible slots get a zero offset.
+static void MakePoseOffset(const RE::hkQsTransformRaw& a_snap, const RE::hkQsTransformRaw& a_live, RE::hkQsTransformRaw& a_out)
+{
+	RE::hkQsTransformRaw off{};
+	off.rotation[3] = 1.0f;
+	if (IsPlausiblePoseQs(a_snap) && IsPlausiblePoseQs(a_live)) {
+		for (int i = 0; i < 3; ++i) {
+			off.translation[i] = a_snap.translation[i] - a_live.translation[i];
+			off.scale[i] = a_snap.scale[i] - a_live.scale[i];
+		}
+		float inv[4];
+		InverseQuat(a_live.rotation, inv);
+		MultiplyQuat(a_snap.rotation, inv, off.rotation);
+		NormalizeQuat(off.rotation);
+		if (off.rotation[3] < 0.0f)
+			for (int i = 0; i < 4; ++i) off.rotation[i] = -off.rotation[i];
+	}
+	a_out = off;
+}
+
+static void ApplyPoseOffset(RE::hkQsTransformRaw& a_pose, const RE::hkQsTransformRaw& a_off, float a_weight)
+{
+	if (!IsPlausiblePoseQs(a_pose)) return;
+	for (int i = 0; i < 3; ++i) {
+		a_pose.translation[i] += a_off.translation[i] * a_weight;
+		a_pose.scale[i] += a_off.scale[i] * a_weight;
+	}
+	static constexpr float kIdentity[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	float part[4];
+	SlerpQuat(kIdentity, a_off.rotation, a_weight, part);
+	MultiplyQuat(part, a_pose.rotation, a_pose.rotation);
+	NormalizeQuat(a_pose.rotation);
+}
+
 // --- hkQsTransform algebra for model-space anchoring ---
 // Havok quaternions are (x, y, z, w) with w at [3]. The inverse assumes
 // uniform scale (FO4 character animations do not animate scale), and
@@ -1720,6 +2158,634 @@ static void InverseQs(const RE::hkQsTransformRaw& t, RE::hkQsTransformRaw& out)
 	r.scale[3] = 0.0f;
 	out = r;
 }
+
+// ---- Contact-preserving blends ----
+// OAR blends mix each bone in its parent's space. When the two poses being
+// blended agree on where a limb's end sits relative to something else (the
+// left hand on the weapon's grip, a hand fixed in front of the camera, a foot
+// planted relative to the root), the limb chain and that other bone's chain
+// still swing along different paths mid-blend, so the contact slips. Measured
+// on the SCAR sprint stop released early: the left hand left the grip by up to
+// 4.3 units halfway through a 0.5 s blend.
+//
+// ContactBlendScope wraps one OAR blend loop. It copies the pose before the
+// blend, builds the pose the blend is heading toward (every write applied at
+// full weight), and once the loop is done, PreserveContacts finds, per limb,
+// the relationship both sides share and bends the limb (two-bone solve on its
+// upper and lower bones) so the blended pose keeps it, weighted like the blend.
+// Relationships the two sides do not share are left to the blend.
+
+struct RelXf
+{
+	float t[3];
+	float q[4];
+};
+
+static constexpr int16_t kContactModelSpace = -2;  // reference = skeleton model space
+static constexpr int kMaxContactRefs = 8;
+static constexpr int kMaxContactLimbs = 4;
+
+struct ContactLimb
+{
+	int16_t upper = -1, lower = -1, end = -1;
+	int16_t refs[kMaxContactRefs]{ -1, -1, -1, -1, -1, -1, -1, -1 };
+	int nRefs = 0;
+};
+
+struct ContactRig
+{
+	const uint8_t* skeleton = nullptr;
+	int16_t count = 0;
+	uint64_t nameHash = 0;  // FNV-1a over every bone name, to catch address reuse
+	int nLimbs = 0;
+	ContactLimb limbs[kMaxContactLimbs];
+};
+
+// Limbs in solve order, each with its references in priority order ("*" =
+// model space). The references are what a limb's end can be holding or
+// resting on: the weapon, the other hand, the head, chest or pelvis (a hand on
+// the hip, on a helmet, across the body), the first-person camera (a hand
+// fixed on screen), or the skeleton itself (a planted foot). Of the ones both
+// sides agree on, the best-agreeing one wins, and on a tie the earlier one. The arms come after the legs, and the left arm after the
+// right because the weapon hangs off the right hand: a right-arm correction
+// moves the weapon, and the left hand must follow the corrected weapon.
+// A reference that hangs below the limb itself (the weapon for the right arm)
+// is dropped when the rig is built.
+struct ContactLimbSpec
+{
+	const char* upper;
+	const char* lower;
+	const char* end;
+	const char* refs[kMaxContactRefs];
+};
+static constexpr ContactLimbSpec kContactLimbSpecs[kMaxContactLimbs] = {
+	{ "LLeg_Thigh", "LLeg_Calf", "LLeg_Foot", { "*", "Pelvis" } },
+	{ "RLeg_Thigh", "RLeg_Calf", "RLeg_Foot", { "*", "Pelvis" } },
+	{ "RArm_UpperArm", "RArm_ForeArm1", "RArm_Hand", { "Camera", "Head", "Chest", "Pelvis", "*" } },
+	{ "LArm_UpperArm", "LArm_ForeArm1", "LArm_Hand", { "Weapon", "RArm_Hand", "Camera", "Head", "Chest", "Pelvis", "*" } },
+};
+
+static const int16_t* GetSkeletonParents(const RE::hkbCharacter* a_char, int16_t a_numBones, const uint8_t** a_skelOut)
+{
+	if (!a_char || a_numBones <= 0) return nullptr;
+	auto* setup = a_char->setup._ptr;
+	if (!setup || reinterpret_cast<uintptr_t>(setup) < 0x10000) return nullptr;
+	auto* skel = reinterpret_cast<const uint8_t*>(setup->animationSkeleton._ptr);
+	if (!skel || reinterpret_cast<uintptr_t>(skel) < 0x10000) return nullptr;
+	auto* parentArr = reinterpret_cast<const RE::hkArrayRawLayout*>(skel + RE::kSkeletonOffset_parentIndices);
+	if (!parentArr->data || parentArr->size != a_numBones) return nullptr;
+	if (a_skelOut) *a_skelOut = skel;
+	return reinterpret_cast<const int16_t*>(parentArr->data);
+}
+
+static bool IsAncestorBone(const int16_t* a_parents, int16_t a_count, int16_t a_ancestor, int16_t a_bone)
+{
+	int guard = 0;
+	for (int16_t b = a_bone; b >= 0 && b < a_count && guard < 128; b = a_parents[b], ++guard) {
+		if (b == a_ancestor) return true;
+	}
+	return false;
+}
+
+static const char* SkeletonBoneName(const uint8_t* a_skel, int16_t a_count, int16_t a_idx)
+{
+	auto* bones = reinterpret_cast<const RE::hkArrayRawLayout*>(a_skel + RE::kSkeletonOffset_bones);
+	if (!bones->data || bones->size != a_count || a_idx < 0 || a_idx >= a_count) return nullptr;
+	auto namePtr = *reinterpret_cast<const uintptr_t*>(
+		reinterpret_cast<const uint8_t*>(bones->data) + a_idx * RE::kHkaBoneStride) & ~uintptr_t(1);
+	return namePtr >= 0x10000 ? reinterpret_cast<const char*>(namePtr) : nullptr;
+}
+
+static bool SkeletonBoneIs(const uint8_t* a_skel, int16_t a_count, int16_t a_idx, const char* a_name)
+{
+	const char* n = SkeletonBoneName(a_skel, a_count, a_idx);
+	return n && _stricmp(n, a_name) == 0;
+}
+
+static uint64_t SkeletonNameHash(const uint8_t* a_skel, int16_t a_count)
+{
+	uint64_t h = 1469598103934665603ull;
+	for (int16_t b = 0; b < a_count; ++b) {
+		const char* n = SkeletonBoneName(a_skel, a_count, b);
+		for (const char* c = n ? n : ""; *c; ++c) {
+			h ^= static_cast<uint8_t>(*c | 0x20);
+			h *= 1099511628211ull;
+		}
+		h ^= 0xFF;
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+// Built once per skeleton and cached. A freed skeleton's address can be reused
+// by another one, so a cache hit is only trusted when the bone count and a
+// hash of every bone name still match.
+static bool GetContactRig(const RE::hkbCharacter* a_char, int16_t a_numBones, ContactRig& a_out, const int16_t*& a_parents)
+{
+	const uint8_t* skel = nullptr;
+	a_parents = GetSkeletonParents(a_char, a_numBones, &skel);
+	if (!a_parents) return false;
+	const uint64_t nameHash = SkeletonNameHash(skel, a_numBones);
+
+	static std::shared_mutex s_rigMutex;
+	static std::unordered_map<const uint8_t*, ContactRig> s_rigBySkel;
+	{
+		std::shared_lock lock(s_rigMutex);
+		auto it = s_rigBySkel.find(skel);
+		if (it != s_rigBySkel.end() && it->second.count == a_numBones && it->second.nameHash == nameHash) {
+			a_out = it->second;
+			return a_out.nLimbs > 0;
+		}
+	}
+
+	ContactRig rig;
+	rig.skeleton = skel;
+	rig.count = a_numBones;
+	rig.nameHash = nameHash;
+	auto find = [&](const char* a_name) -> int16_t {
+		for (int16_t b = 0; b < a_numBones; ++b)
+			if (SkeletonBoneIs(skel, a_numBones, b, a_name)) return b;
+		return -1;
+	};
+	for (const auto& spec : kContactLimbSpecs) {
+		ContactLimb l;
+		l.upper = find(spec.upper);
+		l.lower = find(spec.lower);
+		l.end = find(spec.end);
+		if (l.upper < 0 || l.lower < 0 || l.end < 0) continue;
+		if (a_parents[l.lower] != l.upper || !IsAncestorBone(a_parents, a_numBones, l.lower, l.end)) continue;
+		for (const char* refName : spec.refs) {
+			if (!refName) break;
+			int16_t ref = kContactModelSpace;
+			if (std::strcmp(refName, "*") != 0) {
+				ref = find(refName);
+				if (ref < 0 || IsAncestorBone(a_parents, a_numBones, l.upper, ref)) continue;
+			}
+			l.refs[l.nRefs++] = ref;
+		}
+		if (l.nRefs > 0) rig.limbs[rig.nLimbs++] = l;
+	}
+	{
+		std::unique_lock lock(s_rigMutex);
+		if (s_rigBySkel.size() > 64) s_rigBySkel.clear();
+		s_rigBySkel[skel] = rig;
+	}
+	a_out = rig;
+	return rig.nLimbs > 0;
+}
+
+// Bone a_idx in skeleton model space, composed from the root down. Refuses
+// chains through unwritten (implausible) slots.
+static bool PoseModelOf(const RE::hkQsTransformRaw* a_pose, const int16_t* a_parents, int16_t a_count,
+	int16_t a_idx, RE::hkQsTransformRaw& a_out)
+{
+	int16_t chain[64];
+	int n = 0;
+	for (int16_t b = a_idx; b >= 0; b = a_parents[b]) {
+		if (b >= a_count || n >= 64) return false;
+		if (!IsPlausiblePoseQs(a_pose[b])) return false;
+		chain[n++] = b;
+	}
+	if (n == 0) return false;
+	RE::hkQsTransformRaw acc = a_pose[chain[n - 1]];
+	for (int i = n - 2; i >= 0; --i) ComposeQs(acc, a_pose[chain[i]], acc);
+	a_out = acc;
+	return IsFiniteQs(acc);
+}
+
+static bool PoseRefModelOf(const RE::hkQsTransformRaw* a_pose, const int16_t* a_parents, int16_t a_count,
+	int16_t a_ref, RE::hkQsTransformRaw& a_out)
+{
+	if (a_ref == kContactModelSpace) {
+		a_out = MakeIdentityQs();
+		return true;
+	}
+	return PoseModelOf(a_pose, a_parents, a_count, a_ref, a_out);
+}
+
+// a_end in a_ref's space.
+static bool ComputeRelation(const RE::hkQsTransformRaw* a_pose, const int16_t* a_parents, int16_t a_count,
+	int16_t a_end, int16_t a_ref, RelXf& a_out)
+{
+	RE::hkQsTransformRaw r, e, inv, rel;
+	if (!PoseRefModelOf(a_pose, a_parents, a_count, a_ref, r) || !PoseModelOf(a_pose, a_parents, a_count, a_end, e)) {
+		return false;
+	}
+	InverseQs(r, inv);
+	ComposeQs(inv, e, rel);
+	for (int i = 0; i < 3; ++i) a_out.t[i] = rel.translation[i];
+	for (int i = 0; i < 4; ++i) a_out.q[i] = rel.rotation[i];
+	for (int i = 0; i < 4; ++i)
+		if (!std::isfinite(a_out.q[i])) return false;
+	NormalizeQuat(a_out.q);
+	return std::isfinite(a_out.t[0]) && std::isfinite(a_out.t[1]) && std::isfinite(a_out.t[2]);
+}
+
+static void QuatFromTo(const float a_from[3], const float a_to[3], float a_out[4])
+{
+	auto len = [](const float v[3]) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+	const float la = len(a_from), lb = len(a_to);
+	a_out[0] = a_out[1] = a_out[2] = 0.0f;
+	a_out[3] = 1.0f;
+	if (la < 1e-6f || lb < 1e-6f) return;
+	const float a[3] = { a_from[0] / la, a_from[1] / la, a_from[2] / la };
+	const float b[3] = { a_to[0] / lb, a_to[1] / lb, a_to[2] / lb };
+	const float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+	if (d < -0.9999f) return;  // opposite directions: no unique axis, leave as is
+	a_out[0] = a[1] * b[2] - a[2] * b[1];
+	a_out[1] = a[2] * b[0] - a[0] * b[2];
+	a_out[2] = a[0] * b[1] - a[1] * b[0];
+	a_out[3] = 1.0f + d;
+	NormalizeQuat(a_out);
+}
+
+// Give bone a_idx the model-space rotation a_modelQ by rewriting its local.
+static bool SetModelRotation(RE::hkQsTransformRaw* a_pose, const int16_t* a_parents, int16_t a_count,
+	int16_t a_idx, const float a_modelQ[4])
+{
+	float parentQ[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	const int16_t p = a_parents[a_idx];
+	if (p >= 0) {
+		RE::hkQsTransformRaw pm;
+		if (!PoseModelOf(a_pose, a_parents, a_count, p, pm)) return false;
+		for (int i = 0; i < 4; ++i) parentQ[i] = pm.rotation[i];
+	}
+	float inv[4], local[4];
+	InverseQuat(parentQ, inv);
+	QuatMul(inv, a_modelQ, local);
+	NormalizeQuat(local);
+	// Stay in the old local's hemisphere: q and -q are the same rotation, but
+	// a later sign-blind lerp of this bone would flip or shrink it.
+	if (QuatDot(local, a_pose[a_idx].rotation) < 0.0f)
+		for (float& x : local) x = -x;
+	std::copy_n(local, 4, a_pose[a_idx].rotation);
+	return true;
+}
+
+// Two-bone solve: bend the middle joint so the root-to-end distance matches
+// the target, swing the upper bone to point the end at it, then set the end's
+// rotation. Restores the three locals if anything goes wrong.
+static bool SolveLimb(RE::hkQsTransformRaw* a_pose, const int16_t* a_parents, int16_t a_count,
+	const ContactLimb& a_limb, int16_t a_ref, const RelXf& a_target)
+{
+	const RE::hkQsTransformRaw backup[3] = { a_pose[a_limb.upper], a_pose[a_limb.lower], a_pose[a_limb.end] };
+	auto restore = [&]() {
+		a_pose[a_limb.upper] = backup[0];
+		a_pose[a_limb.lower] = backup[1];
+		a_pose[a_limb.end] = backup[2];
+		return false;
+	};
+	auto sub = [](const float* a, const float* b, float* o) { for (int i = 0; i < 3; ++i) o[i] = a[i] - b[i]; };
+	auto dot = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+
+	const int16_t n = a_count;
+	RE::hkQsTransformRaw R, S, E, H;
+	if (!PoseRefModelOf(a_pose, a_parents, n, a_ref, R) || !PoseModelOf(a_pose, a_parents, n, a_limb.upper, S) ||
+		!PoseModelOf(a_pose, a_parents, n, a_limb.lower, E) || !PoseModelOf(a_pose, a_parents, n, a_limb.end, H)) {
+		return false;
+	}
+	float T[3], Tq[4];
+	{
+		const float st[3] = { a_target.t[0] * R.scale[0], a_target.t[1] * R.scale[1], a_target.t[2] * R.scale[2] };
+		float r[3];
+		QuatRotateVec(R.rotation, st, r);
+		for (int i = 0; i < 3; ++i) T[i] = R.translation[i] + r[i];
+		QuatMul(R.rotation, a_target.q, Tq);
+		NormalizeQuat(Tq);
+	}
+	float preErr[3];
+	sub(H.translation, T, preErr);
+	const float pre2 = dot(preErr, preErr);
+	float se[3], eh[3], st[3];
+	sub(E.translation, S.translation, se);
+	sub(H.translation, E.translation, eh);
+	sub(T, S.translation, st);
+	const float a = std::sqrt(dot(se, se)), b = std::sqrt(dot(eh, eh));
+	if (a < 1e-3f || b < 1e-3f) return false;
+	const float cRaw = std::sqrt(dot(st, st));
+	const float c = std::clamp(cRaw, std::fabs(a - b) + 1e-3f, a + b - 1e-3f);
+
+	// Middle joint: rebuild the lower bone's direction in its current bend plane.
+	const float u[3] = { -se[0] / a, -se[1] / a, -se[2] / a };
+	const float hu = dot(eh, u);
+	float v[3] = { eh[0] - hu * u[0], eh[1] - hu * u[1], eh[2] - hu * u[2] };
+	const float lv = std::sqrt(dot(v, v));
+	if (lv < 0.02f * b) {
+		// Near-straight limb: the bend plane is float noise. A limb that
+		// stays straight (a reaching arm, a locked leg) only needs the swing
+		// below; one that has to bend has no plane to bend in, so give up.
+		if (cRaw < (a + b) * 0.995f) return false;
+	} else {
+		for (float& x : v) x /= lv;
+		const float cosT = std::clamp((a * a + b * b - c * c) / (2.0f * a * b), -1.0f, 1.0f);
+		const float sinT = std::sqrt(std::max(0.0f, 1.0f - cosT * cosT));
+		const float d[3] = { cosT * u[0] + sinT * v[0], cosT * u[1] + sinT * v[1], cosT * u[2] + sinT * v[2] };
+		float q1[4], lm[4];
+		QuatFromTo(eh, d, q1);
+		QuatMul(q1, E.rotation, lm);
+		if (!SetModelRotation(a_pose, a_parents, n, a_limb.lower, lm)) return restore();
+	}
+
+	// Upper bone: swing so the end points at the target.
+	if (!PoseModelOf(a_pose, a_parents, n, a_limb.end, H)) return restore();
+	float sh[3], q2[4], um[4];
+	sub(H.translation, S.translation, sh);
+	QuatFromTo(sh, st, q2);
+	QuatMul(q2, S.rotation, um);
+	if (!SetModelRotation(a_pose, a_parents, n, a_limb.upper, um)) return restore();
+
+	// End rotation.
+	if (!SetModelRotation(a_pose, a_parents, n, a_limb.end, Tq)) return restore();
+
+	// Accept only a solve that landed, stayed finite and did not end further
+	// from the target than it started.
+	if (!PoseModelOf(a_pose, a_parents, n, a_limb.end, H)) return restore();
+	float err[3];
+	sub(H.translation, T, err);
+	const float post2 = dot(err, err);
+	if (!(post2 < 0.25f) || !(post2 <= pre2 + 1e-4f)) return restore();
+	return true;
+}
+
+// True when every bone from a_idx up to the root carries data in this output
+// (pose tracks without a mask are dense).
+static bool PoseChainWritten(const uint8_t* a_tracksPtr, const RE::TrackHeaderRaw& a_poseHeader,
+	const int16_t* a_parents, int16_t a_count, int16_t a_idx)
+{
+	if (a_idx == kContactModelSpace) return true;
+	if ((a_poseHeader.flags & 0x02) == 0) return true;
+	if (a_poseHeader.elementSizeBytes <= 0 || a_poseHeader.capacity <= 0) return false;
+	const auto maskOffset = static_cast<uintptr_t>(a_poseHeader.dataOffset) +
+		static_cast<uintptr_t>(a_poseHeader.elementSizeBytes) * a_poseHeader.capacity;
+	const auto* master = reinterpret_cast<const RE::TrackMasterHeaderRaw*>(a_tracksPtr);
+	const auto* mask = reinterpret_cast<const uint32_t*>(a_tracksPtr + maskOffset);
+	int guard = 0;
+	for (int16_t b = a_idx; b >= 0 && guard < 64; b = a_parents[b], ++guard) {
+		if (b >= a_count || b >= a_poseHeader.capacity) return false;
+		if (static_cast<int32_t>(maskOffset + static_cast<uintptr_t>(b >> 5) * 4 + 4) > master->numBytes) return false;
+		if ((mask[b >> 5] & (1u << (b & 0x1F))) == 0) return false;
+	}
+	return true;
+}
+
+static void BlendAdditiveTransform(RE::hkQsTransformRaw& output,
+	const RE::hkQsTransformRaw& origBase, const RE::hkQsTransformRaw& rep, float w);
+
+class ContactBlendScope
+{
+public:
+	// a_weight: how far the blend moves the live pose toward the other side
+	// (0 = live, 1 = other). Inactive for additive outputs, for weights at
+	// either end, when the setting is off, and for skeletons without limbs.
+	ContactBlendScope(const RE::hkbCharacter* a_char, RE::hkQsTransformRaw* a_pose, int16_t a_numBones,
+		uint8_t* a_tracksPtr, const RE::TrackHeaderRaw& a_poseHeader, float a_weight, const char* a_tag) :
+		_pose(a_pose), _count(a_numBones), _tracks(a_tracksPtr), _header(a_poseHeader), _weight(a_weight), _tag(a_tag)
+	{
+		if (!a_pose || !a_tracksPtr || a_numBones <= 0) return;
+		if (!(a_weight > 0.001f && a_weight < 0.999f)) return;
+		if ((a_poseHeader.flags & 0x01) != 0) return;  // additive output: deltas, not a pose
+		if (!Settings::GetSingleton()->bKeepContactsDuringBlends) return;
+		if (tl_inUse) return;  // one scope per thread at a time (buffers are shared)
+		if (!GetContactRig(a_char, a_numBones, _rig, _parents)) return;
+		// Which limb ends and references carry data BEFORE the blend: the
+		// blend may set mask bits on slots that held stale values until now.
+		for (int li = 0; li < _rig.nLimbs; ++li) {
+			const ContactLimb& l = _rig.limbs[li];
+			_preEnd[li] = PoseChainWritten(a_tracksPtr, a_poseHeader, _parents, a_numBones, l.end);
+			for (int ri = 0; ri < l.nRefs; ++ri)
+				_preRef[li][ri] = PoseChainWritten(a_tracksPtr, a_poseHeader, _parents, a_numBones, l.refs[ri]);
+		}
+		tl_live.assign(a_pose, a_pose + a_numBones);
+		tl_other.assign(a_pose, a_pose + a_numBones);
+		tl_changed.assign(static_cast<size_t>(a_numBones), 0);
+		tl_pinned.assign(static_cast<size_t>(a_numBones), 0);
+		tl_inUse = true;
+		_holding = true;
+		_active = true;
+	}
+
+	~ContactBlendScope()
+	{
+		Release();
+	}
+
+	ContactBlendScope(const ContactBlendScope&) = delete;
+	ContactBlendScope& operator=(const ContactBlendScope&) = delete;
+
+	bool Active() const { return _active; }
+
+	// Mirror one blend write at full weight on the other-side pose.
+	void Target(int16_t a_idx, const RE::hkQsTransformRaw& a_value)
+	{
+		if (!InRange(a_idx)) return;
+		tl_other[a_idx] = a_value;
+		MarkChanged(a_idx);
+	}
+	void Additive(int16_t a_idx, const RE::hkQsTransformRaw& a_base, const RE::hkQsTransformRaw& a_rep)
+	{
+		if (!InRange(a_idx)) return;
+		BlendAdditiveTransform(tl_other[a_idx], a_base, a_rep, 1.0f);
+		MarkChanged(a_idx);
+	}
+	void Offset(int16_t a_idx, const RE::hkQsTransformRaw& a_offset)
+	{
+		if (!InRange(a_idx)) return;
+		ApplyPoseOffset(tl_other[a_idx], a_offset, 1.0f);
+		MarkChanged(a_idx);
+	}
+
+	// Blend one bone and record its full-weight value in one statement.
+	void Lerp(int16_t a_idx, const RE::hkQsTransformRaw& a_target, float a_weight)
+	{
+		Target(a_idx, a_target);
+		LerpTransform(_pose[a_idx], a_target, a_weight);
+	}
+	void BlendAdditive(int16_t a_idx, const RE::hkQsTransformRaw& a_base, const RE::hkQsTransformRaw& a_rep, float a_weight)
+	{
+		Additive(a_idx, a_base, a_rep);
+		BlendAdditiveTransform(_pose[a_idx], a_base, a_rep, a_weight);
+	}
+
+	// A bone something else writes AFTER Finish (a frozen-bone hold). Limbs
+	// through it are not solved and references through it are not used: the
+	// later write would move them out from under the solve.
+	void Pin(int16_t a_idx)
+	{
+		if (InRange(a_idx)) tl_pinned[a_idx] = 1;
+	}
+
+	// Run after the blend loop. Returns the number of limbs corrected.
+	int Finish()
+	{
+		if (!_active || _finished) return 0;
+		_finished = true;
+		struct ReleaseOnExit
+		{
+			ContactBlendScope* self;
+			~ReleaseOnExit()
+			{
+				self->_active = false;
+				self->Release();
+			}
+		} releaseOnExit{ this };
+
+		int corrected = 0;
+		auto fade = [](float x, float lo, float hi) {
+			const float t = std::clamp((x - lo) / (hi - lo), 0.0f, 1.0f);
+			return 1.0f - t * t * (3.0f - 2.0f * t);
+		};
+		for (int li = 0; li < _rig.nLimbs; ++li) {
+			const ContactLimb& l = _rig.limbs[li];
+			if (!_preEnd[li] || !PoseChainWritten(_tracks, _header, _parents, _count, l.end)) continue;
+			if (ChainHas(tl_pinned, l.end)) continue;
+
+			// Nothing on the end's chain or on any reference's chain changed:
+			// every relation is what the live pose already had.
+			bool touched = ChainHas(tl_changed, l.end);
+			for (int ri = 0; ri < l.nRefs && !touched; ++ri)
+				touched = l.refs[ri] >= 0 && ChainHas(tl_changed, l.refs[ri]);
+			if (!touched) continue;
+
+			// Each reference both sides agree on pulls the end toward where
+			// that relation says it belongs. Agreement fades from full under
+			// 1 unit and 7.5 degrees to none past 2 units or 15 degrees, so a
+			// contact that drifts apart (a hand reaching for a magazine) never
+			// switches in one frame. References share in priority order: a
+			// fully agreeing one takes everything, partial ones split what is
+			// left, and every share changes smoothly with agreement.
+			float remaining = 1.0f, total = 0.0f, topShare = 0.0f;
+			int16_t topRef = -1;
+			float accT[3] = { 0.0f, 0.0f, 0.0f };
+			float accQ[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			bool haveQ = false;
+			float firstQ[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			for (int ri = 0; ri < l.nRefs && remaining > 0.001f; ++ri) {
+				const int16_t ref = l.refs[ri];
+				if (!_preRef[li][ri] || !PoseChainWritten(_tracks, _header, _parents, _count, ref)) continue;
+				if (ref >= 0 && ChainHas(tl_pinned, ref)) continue;
+				RelXf rl{}, ro{};
+				if (!ComputeRelation(tl_live.data(), _parents, _count, l.end, ref, rl) ||
+					!ComputeRelation(tl_other.data(), _parents, _count, l.end, ref, ro)) {
+					continue;
+				}
+				float d2 = 0.0f;
+				for (int i = 0; i < 3; ++i) d2 += (rl.t[i] - ro.t[i]) * (rl.t[i] - ro.t[i]);
+				const float qd = std::clamp(std::fabs(QuatDot(rl.q, ro.q)), 0.0f, 1.0f);
+				const float angDeg = 2.0f * std::acos(qd) * 57.29578f;
+				const float k = std::min(fade(std::sqrt(d2), 1.0f, 2.0f), fade(angDeg, 7.5f, 15.0f));
+				const float share = k * remaining;
+				remaining *= (1.0f - k);
+				if (share <= 0.001f) continue;
+
+				// The relation at this point of the blend, placed in model
+				// space on the blended (and already corrected) reference.
+				RelXf rel{};
+				for (int i = 0; i < 3; ++i) rel.t[i] = rl.t[i] + (ro.t[i] - rl.t[i]) * _weight;
+				SlerpQuat(rl.q, ro.q, _weight, rel.q);
+				RE::hkQsTransformRaw refModel;
+				if (!PoseRefModelOf(_pose, _parents, _count, ref, refModel)) continue;
+				const float scaled[3] = { rel.t[0] * refModel.scale[0], rel.t[1] * refModel.scale[1], rel.t[2] * refModel.scale[2] };
+				float rotated[3], q[4];
+				QuatRotateVec(refModel.rotation, scaled, rotated);
+				QuatMul(refModel.rotation, rel.q, q);
+				NormalizeQuat(q);
+				if (!haveQ) {
+					std::copy_n(q, 4, firstQ);
+					haveQ = true;
+				} else if (QuatDot(q, firstQ) < 0.0f) {
+					for (float& x : q) x = -x;
+				}
+				for (int i = 0; i < 3; ++i) accT[i] += (refModel.translation[i] + rotated[i]) * share;
+				for (int i = 0; i < 4; ++i) accQ[i] += q[i] * share;
+				total += share;
+				if (share > topShare) {
+					topShare = share;
+					topRef = ref;
+				}
+			}
+			if (total <= 0.001f) continue;
+
+			RelXf tgt{};
+			for (int i = 0; i < 3; ++i) tgt.t[i] = accT[i] / total;
+			std::copy_n(accQ, 4, tgt.q);
+			NormalizeQuat(tgt.q);
+
+			// Already there: nothing to do.
+			RE::hkQsTransformRaw endModel;
+			if (!PoseModelOf(_pose, _parents, _count, l.end, endModel)) continue;
+			float e2 = 0.0f;
+			for (int i = 0; i < 3; ++i) e2 += (endModel.translation[i] - tgt.t[i]) * (endModel.translation[i] - tgt.t[i]);
+			if (e2 < 1e-4f && std::fabs(QuatDot(endModel.rotation, tgt.q)) > 0.99999f) continue;
+
+			const RE::hkQsTransformRaw unsolved[3] = { _pose[l.upper], _pose[l.lower], _pose[l.end] };
+			if (!SolveLimb(_pose, _parents, _count, l, kContactModelSpace, tgt)) continue;
+			// total = 1 - product of (1 - k): the overall pull, below 1 only
+			// when no reference fully agrees.
+			if (total < 0.999f) {
+				LerpTransform(_pose[l.upper], unsolved[0], 1.0f - total);
+				LerpTransform(_pose[l.lower], unsolved[1], 1.0f - total);
+				LerpTransform(_pose[l.end], unsolved[2], 1.0f - total);
+			}
+			++corrected;
+			static std::atomic<int> s_contactLog{ 0 };
+			if (s_contactLog.fetch_add(1, std::memory_order_relaxed) < 16) {
+				const char* endName = SkeletonBoneName(_rig.skeleton, _count, l.end);
+				const char* refName = topRef == kContactModelSpace ? "model space" : SkeletonBoneName(_rig.skeleton, _count, topRef);
+				logger::info("[OAR-Contact] {}: kept '{}' on '{}' through the blend (w={:.3f}, pull={:.2f}, slip {:.2f})",
+					_tag ? _tag : "blend", endName ? endName : "?", refName ? refName : "?", _weight, total, std::sqrt(e2));
+			}
+		}
+		return corrected;
+	}
+
+private:
+	bool InRange(int16_t a_idx) const { return _active && a_idx >= 0 && a_idx < _count; }
+
+	void MarkChanged(int16_t a_idx)
+	{
+		if (std::memcmp(&tl_other[a_idx], &tl_live[a_idx], sizeof(RE::hkQsTransformRaw)) != 0)
+			tl_changed[a_idx] = 1;
+	}
+
+	// True when a_idx or any of its ancestors is flagged.
+	bool ChainHas(const std::vector<uint8_t>& a_flags, int16_t a_idx) const
+	{
+		int guard = 0;
+		for (int16_t b = a_idx; b >= 0 && b < _count && guard < 64; b = _parents[b], ++guard)
+			if (a_flags[b]) return true;
+		return false;
+	}
+
+	// The shared buffers are free for the next scope on this thread once
+	// this one has finished.
+	void Release()
+	{
+		if (_holding) {
+			tl_inUse = false;
+			_holding = false;
+		}
+	}
+
+	inline static thread_local std::vector<RE::hkQsTransformRaw> tl_live;
+	inline static thread_local std::vector<RE::hkQsTransformRaw> tl_other;
+	inline static thread_local std::vector<uint8_t> tl_changed;
+	inline static thread_local std::vector<uint8_t> tl_pinned;
+	inline static thread_local bool tl_inUse = false;
+
+	RE::hkQsTransformRaw* _pose;
+	int16_t _count;
+	uint8_t* _tracks;
+	const RE::TrackHeaderRaw& _header;
+	float _weight;
+	const char* _tag;
+	ContactRig _rig{};
+	const int16_t* _parents = nullptr;
+	bool _preEnd[kMaxContactLimbs]{};
+	bool _preRef[kMaxContactLimbs][kMaxContactRefs]{};
+	bool _active = false;
+	bool _finished = false;
+	bool _holding = false;
+};
 
 // Set the "modified bones" bitmask bit for a bone in the pose track's output.
 //
@@ -3709,6 +4775,8 @@ namespace
 			// Events with a payload (CullBone.X, SoundPlay.X, ...) display as
 			// tag.payload — the engine splits dotted annotations on dispatch,
 			// so tag alone would read as just "CullBone".
+			OARTestExports::NoteAnimEvent("", evtStr);
+			OnOneShotEvent(evtStr);
 			if (AnimationLog::GetSingleton()->IsEnabled() && refr) {
 				std::string display(evtStr);
 				if (const char* pay = a_event.payload.c_str(); pay && pay[0]) {
@@ -4199,6 +5267,7 @@ void ClearClipRuntimeState()
 		std::unique_lock lock(s_bypassMutex);
 		s_bypassSet.clear();
 	}
+	ClearAllOneShotState();
 	{
 		std::unique_lock lock(s_builtTriggersMutex);
 		s_builtTriggers.clear();
@@ -4283,6 +5352,10 @@ static void PerformGlobalDisableRestore()
 		s_fullBodyBlendMap.clear();
 		s_fullBodyBlendActiveCount.store(0, std::memory_order_relaxed);
 	}
+	{
+		std::lock_guard lock(s_activateFrameMutex);
+		s_activateFrame.clear();
+	}
 
 	// 4) Clear per-clip replacement bookkeeping (active submods, annotation
 	//    cursors, and the "Active Replacements" UI/API views).
@@ -4291,6 +5364,8 @@ static void PerformGlobalDisableRestore()
 		s_activeSubModMap.clear();
 		s_activeSubModBinding.clear();
 	}
+	// Holds SubMod pointers too; this is also the config reload's clear.
+	ClearAllOneShotState();
 	{
 		std::unique_lock lock(s_annotStateMutex);
 		s_annotStateMap.clear();
@@ -4598,6 +5673,11 @@ namespace
 	static std::unordered_map<std::string, std::vector<std::string>> s_leafOverrideSuffixes;
 	static std::vector<std::unique_ptr<std::string>> s_persistentStrings;
 	static bool s_lookupBuilt = false;
+	// Set by the first clip query (Clips API / OAR_ActiveClipsV1). With no
+	// replacement animations installed the name lookup is never built, so the
+	// per-frame poll that resolves real clip paths would never run and every
+	// query would return an empty resolvedPath. A query turns the poll on.
+	static std::atomic<bool> s_clipQueryPollRequested{ false };
 
 	// s_originalAnimMap declared above ClearClipRuntimeState()
 
@@ -5919,6 +6999,268 @@ namespace
 		return smIt->second;
 	}
 
+	// Per-Update driver for a one-shot submod installed on a_clip (see
+	// OneShotClipState). Runs after the engine's own _Update and before OAR
+	// picks this frame's winner, so a release decided here takes effect before
+	// this frame's Generate samples the clip.
+	//
+	// End of animation, full-body replacements only (the clone is in the slot):
+	//   1. localTime + one step >= duration. The engine would reach the end or
+	//      wrap on its NEXT update, so the release lands one frame early and
+	//      the replacement's last frame is not shown. A SINGLE_PLAY clip never
+	//      reaches its end on the short replacement, which keeps the clip
+	//      alive for the longer original.
+	//   2. localTime went backwards since the previous Update (a wrap that
+	//      test 1 missed, for example after a frame hitch). Same test the
+	//      annotation tracker uses for its loop detection.
+	// Returns true when the submod was released at its end in this call. The
+	// caller then skips deactivationDelay on the restore path. Also marks the
+	// submod spent when it is no longer the clip's active submod.
+	// The live submod that owns the clone in a clip's animation slot, or null.
+	// Several clip generators can share one binding slot, so a generator can be
+	// playing a clone another generator installed and have no active-submod
+	// record of its own (first-person run clip after a sprint, 2026-12-13).
+	// The cache names the owner as an opaque tag; it is returned only when a
+	// current candidate for that suffix carries the same pointer, so a tag left
+	// over from before a config reload is never dereferenced.
+	static SubMod* LiveOwnerOfSlotClone(RE::hkbClipGenerator* a_clip)
+	{
+		auto** slot = a_clip->GetAnimationSlot();
+		if (!slot || !*slot) return nullptr;
+		std::string suffix;
+		const void* owner = nullptr;
+		if (!AnimationCache::GetSingleton()->GetReplacementIdentity(*slot, suffix, owner) || !owner) return nullptr;
+		std::shared_lock rlock(s_nameLookupMutex);
+		auto it = s_suffixToInfos.find(suffix);
+		if (it == s_suffixToInfos.end()) return nullptr;
+		for (auto* info : it->second) {
+			if (info && info->parentSubMod && static_cast<const void*>(info->parentSubMod) == owner) {
+				return info->parentSubMod;
+			}
+		}
+		return nullptr;
+	}
+
+	// Local time of the one-shot this thread released in the current Update
+	// call, read BEFORE the restartClipOnRelease rewind; negative when none.
+	// Consumed by the blend-out start in the same Update.
+	static thread_local float tl_oneShotReleaseTime = -1.0f;
+
+	static bool UpdateOneShotClip(RE::hkbClipGenerator* a_clip, float a_timestep)
+	{
+		const SubMod* tracked = nullptr;
+		float lastT = -1.f;
+		float lastStep = 0.f;
+		{
+			std::shared_lock lock(s_oneShotMutex);
+			auto it = s_oneShotState.find(a_clip);
+			if (it != s_oneShotState.end() && it->second.installed) {
+				tracked = it->second.installed;
+				lastT = it->second.lastLocalTime;
+				lastStep = it->second.lastStep;
+			}
+		}
+		if (!tracked) {
+			// Not every install path reports to NoteOneShotInstalled (a replacement
+			// that stays in the slot across a restart of the clip, for one), so
+			// adopt whatever one-shot submod is installed here and not yet spent.
+			SubMod* adopt = ValidatedActiveSubMod(a_clip);
+			if (!adopt) adopt = LiveOwnerOfSlotClone(a_clip);
+			if (!adopt || !adopt->IsOneShot() || IsOneShotSpent(a_clip, adopt) || OneShotEventBlocks(a_clip, adopt)) return false;
+			auto** adoptSlot = a_clip->GetAnimationSlot();
+			if (!adoptSlot || !*adoptSlot || !AnimationCache::GetSingleton()->IsOurReplacement(*adoptSlot)) return false;
+			NoteOneShotInstalled(a_clip, adopt);
+			tracked = adopt;
+		}
+
+		SubMod* active = ValidatedActiveSubMod(a_clip);
+		if (!active) {
+			// Installed by the activation pre-swap: no active-submod record, but
+			// the clone in the slot names its owner. Pointer compare only.
+			if (auto** ownSlot = a_clip->GetAnimationSlot(); ownSlot && *ownSlot) {
+				std::string ownSuffix;
+				const void* owner = nullptr;
+				if (AnimationCache::GetSingleton()->GetReplacementIdentity(*ownSlot, ownSuffix, owner) &&
+					owner == static_cast<const void*>(tracked)) {
+					active = const_cast<SubMod*>(tracked);
+				}
+			}
+		}
+		if (active != tracked) {
+			
+			// Another submod took the clip over, or the entry was dropped.
+			MarkOneShotSpent(a_clip, tracked);
+			return false;
+		}
+		// active == tracked from here on, so the pointer is live.
+
+		float duration = 0.0f;
+		if (auto** slot = a_clip->GetAnimationSlot(); slot && *slot &&
+			AnimationCache::GetSingleton()->IsOurReplacement(*slot) &&
+			!IsBadReadPtr(*slot, 0x18)) {
+			duration = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(*slot) + 0x14);
+		}
+		float t = a_clip->GetLocalTime();
+		if (duration <= 0.01f) {
+			
+			// Track-filtered or mid blend-out: the clone is not in the slot.
+			return false;
+		}
+
+		// Hold: the hold event arrived during this play. Every copy stays on the
+		// play's frame at that event while the game's own transition fades the
+		// clip out. Playing on instead adds the transition's motion to the fade:
+		// a sprint start ended by SprintStop 9 frames in kept lowering and turning
+		// the gun while it faded, and the gun rose past the run pose and dropped
+		// back (measured 2026-12-16). Released after a second if still running.
+		bool holdExpired = false;
+		if (!tracked->GetOneShotHoldEvent().empty()) {
+			float heldFor = 0.f;
+			float holdT = -1.f;
+			{
+				std::shared_lock lock(s_oneShotMutex);
+				holdT = OneShotHoldTimeLocked(tracked, s_oneShotGameSeconds.load(std::memory_order_relaxed), heldFor);
+			}
+			if (holdT >= 0.f) {
+				if (heldFor > 1.0f) {
+					holdExpired = true;
+				} else {
+					holdT = (std::min)(holdT, duration - 1.0f / 60.0f);
+					*reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(a_clip) + 0x140) = holdT;
+					if (auto* ctrl = static_cast<uint8_t*>(a_clip->GetAnimationControlRaw()); ctrl && !IsBadReadPtr(ctrl, 0x18)) {
+						*reinterpret_cast<float*>(ctrl + 0x10) = holdT;
+					}
+					static std::atomic<int> s_holdLog{ 0 };
+					if (lastT >= 0.f && s_holdLog.fetch_add(1, std::memory_order_relaxed) < 40) {
+						logger::info("[OAR-OneShot] '{}' on clip {:X} holds at t {:.3f} (was {:.3f})",
+							tracked->GetName(), reinterpret_cast<uintptr_t>(a_clip), holdT, t);
+					}
+					std::unique_lock lock(s_oneShotMutex);
+					if (auto it = s_oneShotState.find(a_clip); it != s_oneShotState.end() && it->second.installed == tracked) {
+						it->second.lastLocalTime = -1.f;
+					}
+					return false;
+				}
+			}
+		}
+
+		// Event-bound play shared by several generators: the first one keeps its
+		// own time and fixes the play's length; the others follow the play's clock
+		// (see OneShotGroup). Their playback speed may be 0.2 (run-to-idle blend),
+		// so the time is set every update, not once.
+		bool playOver = false;
+		if (!tracked->GetOneShotResetEvent().empty()) {
+			float start = -1.f;
+			const void* leader = nullptr;
+			{
+				std::unique_lock lock(s_oneShotMutex);
+				if (auto it = s_oneShotGroup.find(tracked); it != s_oneShotGroup.end()) {
+					if (it->second.duration <= 0.f && (it->second.leader == a_clip || !it->second.leader)) it->second.duration = duration;
+					start = it->second.start;
+					leader = it->second.leader;
+				}
+			}
+			if (start >= 0.f && leader != a_clip) {
+				float want = s_oneShotGameSeconds.load(std::memory_order_relaxed) - start;
+				// The play is over: finish this copy on its last frame. Left on its
+				// own clock, a looping run clip had wrapped to 0.004 s and released
+				// from the stop's FIRST frame (the sprint pose), and that offset
+				// showed when the player moved again (2026-12-16).
+				if (want >= duration) {
+					want = duration - 0.5f / 60.0f;
+					playOver = true;  // released below, whatever the measured step
+				}
+				if (want >= 0.f && std::fabs(want - t) > 0.25f / 60.0f) {
+					*reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(a_clip) + 0x140) = want;
+					if (auto* ctrl = static_cast<uint8_t*>(a_clip->GetAnimationControlRaw()); ctrl && !IsBadReadPtr(ctrl, 0x18)) {
+						*reinterpret_cast<float*>(ctrl + 0x10) = want;
+					}
+					static std::atomic<int> s_joinLog{ 0 };
+					if (s_joinLog.fetch_add(1, std::memory_order_relaxed) < 40) {
+						logger::info("[OAR-OneShot] '{}' on clip {:X} follows the play: t {:.3f} -> {:.3f}",
+							tracked->GetName(), reinterpret_cast<uintptr_t>(a_clip), t, want);
+					}
+					// Keep the end and wrap checks below on the followed time.
+					{
+						std::unique_lock lock(s_oneShotMutex);
+						if (auto it = s_oneShotState.find(a_clip); it != s_oneShotState.end() && it->second.installed == tracked &&
+							it->second.lastLocalTime > want) {
+							it->second.lastLocalTime = -1.f;
+						}
+					}
+					if (lastT > want) lastT = -1.f;
+					t = want;
+				}
+			}
+		}
+
+		// One tick of local time. Measured from the clip itself when a previous
+		// sample exists: the playbackSpeed field read 42.9 on a first-person sighted
+		// idle in the 2026-12-13 harness run (local time still advanced 1/60 s a
+		// tick), which released the replacement on its first frame.
+		// The Update hook can run more than once at the same local time, and the
+		// timestep argument was 0.1 s or more in the same run, so neither is used:
+		// the step is the last advance this clip actually made, or one 60 Hz frame
+		// until one has been seen.
+		(void)a_timestep;
+		float step = (lastT >= 0.f && t > lastT) ? (t - lastT) : lastStep;
+		if (!(step > 0.001f)) step = 1.0f / 60.0f;
+		if (step > 0.1f) step = 0.1f;
+		const char* why = nullptr;
+		bool cancelled = false;
+		if (!tracked->GetOneShotCancelEvent().empty()) {
+			std::shared_lock lock(s_oneShotMutex);
+			cancelled = OneShotCancelledLocked(tracked);
+		}
+		if (cancelled) {
+			why = "was cancelled";
+		} else if (holdExpired) {
+			why = "was held too long";
+		} else if (playOver || t + step >= duration) {
+			why = "reached its end";
+		} else if (lastT >= 0.f && t < lastT - 0.01f) {
+			why = "wrapped";
+		}
+		if (!why) {
+			std::unique_lock lock(s_oneShotMutex);
+			auto it = s_oneShotState.find(a_clip);
+			if (it != s_oneShotState.end() && it->second.installed == tracked) {
+				it->second.lastLocalTime = t;
+				if (lastT >= 0.f && t > lastT) it->second.lastStep = step;
+			}
+			return false;
+		}
+
+		MarkOneShotSpent(a_clip, tracked);
+		// A play-once lock would replay this submod as the recorded winner
+		// without consulting the gate: drop it so the winner loop runs.
+		{
+			std::unique_lock poLock(s_playOnceDecisionMutex);
+			s_playOnceDecision.erase(a_clip);
+		}
+		static std::atomic<int> s_oneShotEndLog{ 0 };
+		if (s_oneShotEndLog.fetch_add(1, std::memory_order_relaxed) < 40) {
+			logger::info("[OAR-OneShot] released '{}' at its end ({}) on clip {:X}: t={:.3f} prevT={:.3f} duration={:.3f} step={:.4f}",
+				active->GetName(), why, reinterpret_cast<uintptr_t>(a_clip), t, lastT, duration, step);
+		}
+		// Fade out of the frame that was on screen. A clip the game rewound (the
+		// run generator reused on MoveStart read t 0.000 after 0.083) or wrapped
+		// would otherwise fade from the transition's first frame.
+		tl_oneShotReleaseTime = (lastT >= 0.f && t < lastT) ? lastT : t;
+		if (active->GetRestartClipOnRelease()) {
+			// Rewind the clip so the original, restored further down in this same
+			// Update, is sampled from its first frame. Without this the original
+			// carries on from the transition's end time, which is mid-stride for a
+			// sprint loop (visible pop, 2026-12-13). hkbClipGenerator::m_localTime
+			// is at +0x140 and the animation control's local time at +0x10.
+			*reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(a_clip) + 0x140) = 0.0f;
+			if (auto* ctrl = static_cast<uint8_t*>(a_clip->GetAnimationControlRaw()); ctrl && !IsBadReadPtr(ctrl, 0x18)) {
+				*reinterpret_cast<float*>(ctrl + 0x10) = 0.0f;
+			}
+		}
+		return true;
+	}
+
 	static void EnsureDirectSuffixForClip(RE::hkbClipGenerator* a_clip, const std::string& a_realPath)
 	{
 		if (!Settings::GetSingleton()->bDirectPathMatching || a_realPath.empty()) return;
@@ -6375,7 +7717,44 @@ namespace
 	// registered actor's graphs, memoised per clip. Returns nullptr when the
 	// owner cannot be established — callers must then skip, never assume the
 	// player (field bug 2026-09-03: NPC reloads refilled the player's ammo).
+	// A registered owner can outlive its actor: the registry is refreshed every
+	// 30 frames and only by actors that still exist, so a removed actor stays
+	// mapped until a load clears the caches, and its freed graph address can be
+	// handed to the next actor. In the 2026-12-13 harness run a removed creature
+	// (form ID already 0) was returned as the owner of the next creature's clips.
+	// A deleted reference has its form ID cleared or the deleted flag set.
+	static bool ClipOwnerStillValid(RE::TESObjectREFR* a_owner)
+	{
+		if (!a_owner || IsBadReadPtr(a_owner, 0x20)) return false;
+		return a_owner->GetFormID() != 0 && !a_owner->IsDeleted();
+	}
+
+	static void ForgetClipOwner(RE::TESObjectREFR* a_owner)
+	{
+		{
+			std::unique_lock lock(s_characterCacheMutex);
+			std::erase_if(s_rootGraphOwners, [a_owner](const auto& e) { return e.second == a_owner; });
+			std::erase_if(s_rootHkGraphOwners, [a_owner](const auto& e) { return e.second == a_owner; });
+		}
+		std::unique_lock lock(s_clipOwnerMutex);
+		std::erase_if(s_clipOwnerCache, [a_owner](const auto& e) { return e.second == a_owner; });
+	}
+
+	static RE::TESObjectREFR* ResolveClipOwnerUnchecked(RE::hkbClipGenerator* a_clip, const RE::hkbContext* a_context);
+
 	static RE::TESObjectREFR* ResolveClipOwner(RE::hkbClipGenerator* a_clip, const RE::hkbContext* a_context)
+	{
+		auto* owner = ResolveClipOwnerUnchecked(a_clip, a_context);
+		if (owner && !ClipOwnerStillValid(owner)) {
+			ForgetClipOwner(owner);
+			// One retry against the cleaned registry; the live actor may already be registered.
+			owner = ResolveClipOwnerUnchecked(a_clip, a_context);
+			if (owner && !ClipOwnerStillValid(owner)) owner = nullptr;
+		}
+		return owner;
+	}
+
+	static RE::TESObjectREFR* ResolveClipOwnerUnchecked(RE::hkbClipGenerator* a_clip, const RE::hkbContext* a_context)
 	{
 		if (!a_clip) return nullptr;
 		const uint64_t frame = s_currentFrame.load(std::memory_order_relaxed);
@@ -6630,9 +8009,98 @@ namespace
 	// classifier (player graph index works even before the clip's path
 	// resolves); allow when genuinely unknown (NPC/unresolved paths keep
 	// today's behavior).
+	// First folder after "actors\" in a path, lowercased ("feralghoul",
+	// "character", "powerarmor"). Empty when the path has no actors segment.
+	// Lets the file-scope one-shot helpers above ask whether a clip is the player's.
+	static const bool s_oneShotOwnerHook = (s_oneShotClipIsPlayers = [](RE::hkbClipGenerator* a_clip) {
+		auto* owner = ResolveClipOwner(a_clip, nullptr);
+		return owner && owner == RE::PlayerCharacter::GetSingleton();
+	}, true);
+
+	static std::string ActorFolderOfPath(const std::string& a_path)
+	{
+		std::string lower = a_path;
+		std::ranges::transform(lower, lower.begin(),
+			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		std::ranges::replace(lower, '/', '\\');
+		const auto pos = lower.find("actors\\");
+		if (pos == std::string::npos) return {};
+		const auto end = lower.find('\\', pos + 7);
+		if (end == std::string::npos || end == pos + 7) return {};
+		return lower.substr(pos + 7, end - (pos + 7));
+	}
+
+	// Actor gate, always on. Creature behaviors name their clips by template
+	// ("..\Alien\Animations\WalkForward.hkt" on a feral ghoul), so a creature
+	// clip's suffix is only its leaf and every creature's "walkforward" or
+	// "idle" replacement is a candidate for every other creature. Installing a
+	// yaoguai file (83 tracks) on a feral ghoul (65) crashed the game in the
+	// 2026-12-13 harness run. A replacement under meshes\actors\<folder>\ is
+	// accepted only when <folder> is the folder of the owner's race skeleton,
+	// or one of the folders that share that skeleton. Unknown on either side
+	// (owner not resolved yet, file outside actors\) keeps the old behavior.
+	static bool ActorFolderAllowsFile(RE::hkbClipGenerator* a_clip, const std::string& a_filePath)
+	{
+		const std::string fileFolder = ActorFolderOfPath(a_filePath);
+		if (fileFolder.empty() || fileFolder == "shared" || fileFolder == "sharedkillmoves") return true;
+		auto* owner = ResolveClipOwner(a_clip, nullptr);
+		auto* actor = owner ? owner->As<RE::Actor>() : nullptr;
+		if (!actor || !actor->race) return true;
+		std::string raceFolder;
+		for (int i = 0; i < 2 && raceFolder.empty(); ++i) {
+			if (const char* model = actor->race->skeletonModel[i].GetModel(); model && model[0] != '\0') {
+				raceFolder = ActorFolderOfPath(model);
+			}
+		}
+		if (raceFolder.empty() || raceFolder == fileFolder) return true;
+		// Folders that play on the same skeleton as the race's own folder.
+		static constexpr std::pair<std::string_view, std::string_view> kShared[] = {
+			{ "character", "powerarmor" }, { "powerarmor", "character" },
+			{ "dogmeat", "viciousdog" }, { "viciousdog", "dogmeat" },
+			{ "robot", "createabot" }, { "createabot", "robot" },
+		};
+		for (const auto& [race, file] : kShared) {
+			if (raceFolder == race && fileFolder == file) return true;
+		}
+		// One line per (actor, file folder) pair, at most 200 pairs a session.
+		static std::mutex s_actorGateLogMutex;
+		static std::unordered_set<uint64_t> s_actorGateLogged;
+		bool logIt = false;
+		{
+			std::lock_guard lock(s_actorGateLogMutex);
+			const uint64_t key = (static_cast<uint64_t>(owner->GetFormID()) << 32) ^ std::hash<std::string>{}(fileFolder);
+			logIt = s_actorGateLogged.size() < 200 && s_actorGateLogged.insert(key).second;
+		}
+		if (logIt) {
+			logger::info("[OAR-ActorGate] blocked '{}' ({} file) on actor {:X} whose skeleton is in '{}'",
+				a_filePath, fileFolder, owner->GetFormID(), raceFolder);
+		}
+		return false;
+	}
+
 	static bool ClaimSkeletonAllowed(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
 	{
 		if (!a_info) return false;
+		// One-shot submods: refused once spent for this clip's play-through.
+		// Every candidate-selection loop calls this gate, so this one check
+		// covers the Update winner loop, the Leaf Matching claims and the
+		// Activate pre-swap.
+		if (a_info->parentSubMod && a_info->parentSubMod->IsOneShot() &&
+			(IsOneShotSpent(a_clip, a_info->parentSubMod) || OneShotEventBlocks(a_clip, a_info->parentSubMod))) {
+			static std::atomic<int> s_oneShotSkipLog{ 0 };
+			if (s_oneShotSkipLog.fetch_add(1, std::memory_order_relaxed) < 40) {
+				logger::info("[OAR-OneShot] skipped spent submod '{}' for clip {:X} (t={:.3f}); eligible again when the game restarts the clip or its event arrives",
+					a_info->parentSubMod->GetName(), reinterpret_cast<uintptr_t>(a_clip),
+					a_clip ? a_clip->GetLocalTime() : -1.0f);
+			}
+			return false;
+		}
+		{
+			const std::string& gatePath = (a_info->archiveResource && !a_info->resourcePath.empty())
+				? a_info->resourcePath
+				: (!a_info->absoluteDiskPath.empty() ? a_info->absoluteDiskPath : a_info->replacementPath);
+			if (!ActorFolderAllowsFile(a_clip, gatePath)) return false;
+		}
 		// This protection is deliberately opt-in. A special idle may use a
 		// third-person-authored animation while hosted by the player's first-person
 		// behavior graph, so graph perspective alone can otherwise reject a valid
@@ -7164,7 +8632,8 @@ namespace
 		// pre-swap doesn't build the control from a different file on re-Activate.
 		{
 			SubMod* active = ValidatedActiveSubMod(a_clipGen);
-			if (active && !active->IsInterruptible() && !active->IsDisabled()) {
+			if (active && !active->IsInterruptible() && !active->IsDisabled() &&
+				!(active->IsOneShot() && IsOneShotSpent(a_clipGen, active))) {
 				for (auto* info : a_candidates) {
 					if (info && info->parentSubMod == active) return info;
 				}
@@ -7773,6 +9242,10 @@ namespace
 	void hkbClipGenerator_Activate(RE::hkbClipGenerator* a_this, const RE::hkbContext* a_context)
 	{
 		OAR_PERF_SCOPE(kActivate);
+		// A new play-through of this clip: one-shot submods are eligible again.
+		// Must run before the pre-swap evaluation below.
+		ClearOneShotClip(a_this);
+		NoteClipActivated(a_this);
 		// A generator can be reused for a different graph/actor: forget the memoised owner.
 		{
 			std::unique_lock olock(s_clipOwnerMutex);
@@ -7966,7 +9439,15 @@ namespace
 											if (auto* winner = EvaluateWinningInfo(candIt->second, refrPre, a_this)) {
 												replacement = cachePre->GetOrBuildRuntimeAnim(
 													exactPre, *animSlotPre, winner->parentSubMod);
-												if (replacement) preSwapWinner = winner;
+												if (replacement) {
+													preSwapWinner = winner;
+													// The pre-swap installs without writing s_activeSubModMap, so the
+													// one-shot tracker has to be told here (a first-person run clip
+													// installed this way never released at its end, 2026-12-13).
+													if (winner->parentSubMod && winner->parentSubMod->IsOneShot()) {
+														NoteOneShotInstalled(a_this, winner->parentSubMod);
+													}
+												}
 											}
 										}
 									}
@@ -8000,7 +9481,15 @@ namespace
 								if (winner) {
 									replacement = cachePre->GetOrBuildRuntimeAnim(activeSuffix, *animSlotPre,
 										winner->parentSubMod);
-									if (replacement) preSwapWinner = winner;
+									if (replacement) {
+										preSwapWinner = winner;
+										// The pre-swap installs without writing s_activeSubModMap, so the
+										// one-shot tracker has to be told here (a first-person run clip
+										// installed this way never released at its end, 2026-12-13).
+										if (winner->parentSubMod && winner->parentSubMod->IsOneShot()) {
+											NoteOneShotInstalled(a_this, winner->parentSubMod);
+										}
+									}
 								}
 							}
 
@@ -8802,6 +10291,17 @@ namespace
 			(a_this->mode == RE::MODE_SINGLE_PLAY) &&
 			(a_this->GetLocalTime() < 0.15f);
 
+		// ===== One-shot submods =====
+		// Before any winner selection (the Leaf Matching pre-pass included):
+		// release an installed one-shot submod whose animation has reached its
+		// end. It is marked spent, so every selection path below refuses it and
+		// the conditions-failed branch at the bottom restores the clip the same
+		// way a condition failure does, minus deactivationDelay.
+		tl_oneShotReleaseTime = -1.0f;
+		const bool oneShotEndedNow =
+			SubMod::AnyOneShotSubMod().load(std::memory_order_relaxed) &&
+			UpdateOneShotClip(a_this, a_timestep);
+
 		// ===== Vanilla annotation backup driver =====
 		// Fires the armed missing annotations of an UN-replaced play at their
 		// authored times (see VanillaAnnotBackup). Passive while nested inside
@@ -9222,8 +10722,11 @@ namespace
 					// Entry grace: no lock during the play's first moments — the
 					// pre-pass must re-evaluate conditions so a racy entry read
 					// (see inEntryGrace) self-corrects on leaf-matched clips too.
+					// A spent one-shot submod holds no lock either: it was
+					// released and must not be re-selected (see OneShotClipState).
 					if (active && !active->IsInterruptible() && !active->IsDisabled() &&
-						!inEntryGrace) {
+						!inEntryGrace &&
+						!(active->IsOneShot() && IsOneShotSpent(a_this, active))) {
 						lockedActive = active;
 					}
 				}
@@ -9670,7 +11173,10 @@ namespace
 			// Validated: a stale entry on a recycled clip must not lock in the
 			// old weapon's submod (see ValidatedActiveSubMod).
 			SubMod* activeSub = ValidatedActiveSubMod(a_this);
-			if (activeSub && !activeSub->IsInterruptible() && !activeSub->IsDisabled()) {
+			// A spent one-shot submod is not a lock: the winner loop below
+			// must run so the gate refuses it and the restore path drops it.
+			if (activeSub && !activeSub->IsInterruptible() && !activeSub->IsDisabled() &&
+				!(activeSub->IsOneShot() && IsOneShotSpent(a_this, activeSub))) {
 				bool allowReeval = false;
 
 				// Check if a loop/echo event allows re-evaluation
@@ -9998,9 +11504,14 @@ namespace
 				}
 			}
 			if (winningInfo && winningInfo->parentSubMod) {
-				std::unique_lock smLock(s_activeSubModMutex);
-				s_activeSubModMap[a_this] = winningInfo->parentSubMod;
-				s_activeSubModBinding[a_this] = originalAnim;
+				{
+					std::unique_lock smLock(s_activeSubModMutex);
+					s_activeSubModMap[a_this] = winningInfo->parentSubMod;
+					s_activeSubModBinding[a_this] = originalAnim;
+				}
+				if (winningInfo->parentSubMod->IsOneShot()) {
+					NoteOneShotInstalled(a_this, winningInfo->parentSubMod);
+				}
 			}
 		} else {
 
@@ -10261,9 +11772,14 @@ namespace
 			}
 			// Record in activeSubModMap so the interruptible check works for track-filtered submods too
 			if (winningInfo->parentSubMod) {
-				std::unique_lock smLock(s_activeSubModMutex);
-				s_activeSubModMap[a_this] = winningInfo->parentSubMod;
-				s_activeSubModBinding[a_this] = originalAnim;
+				{
+					std::unique_lock smLock(s_activeSubModMutex);
+					s_activeSubModMap[a_this] = winningInfo->parentSubMod;
+					s_activeSubModBinding[a_this] = originalAnim;
+				}
+				if (winningInfo->parentSubMod->IsOneShot()) {
+					NoteOneShotInstalled(a_this, winningInfo->parentSubMod);
+				}
 			}
 			static int s_tfLog = 0;
 			if (s_tfLog < 3) {
@@ -10323,9 +11839,14 @@ namespace
 						// Fire custom "on start" events and track active SubMod
 						if (winningInfo && winningInfo->parentSubMod && refr) {
 							QueueCustomEvents(refr, winningInfo->parentSubMod->eventsOnStart, "onStart");
-							std::unique_lock smLock(s_activeSubModMutex);
-							s_activeSubModMap[a_this] = winningInfo->parentSubMod;
-							s_activeSubModBinding[a_this] = originalAnim;
+							{
+								std::unique_lock smLock(s_activeSubModMutex);
+								s_activeSubModMap[a_this] = winningInfo->parentSubMod;
+								s_activeSubModBinding[a_this] = originalAnim;
+							}
+							if (winningInfo->parentSubMod->IsOneShot()) {
+								NoteOneShotInstalled(a_this, winningInfo->parentSubMod);
+							}
 						}
 
 						if (AnimationLog::GetSingleton()->IsEnabled() && winningInfo) {
@@ -10885,7 +12406,10 @@ namespace
 			auto smIt = s_activeSubModMap.find(a_this);
 			if (smIt != s_activeSubModMap.end() && smIt->second) {
 				float delay = smIt->second->GetDeactivationDelay();
-				if (delay > 0.0f) {
+				// A one-shot submod released at the end of its own animation
+				// goes now: holding it would let the replacement wrap and be
+				// seen restarting from 0.
+				if (delay > 0.0f && !oneShotEndedNow) {
 					std::unique_lock ddLock(s_deactDelayMutex);
 					auto& ds = s_deactivationDelay[a_this];
 					if (!ds.active) {
@@ -10905,6 +12429,12 @@ namespace
 			}
 		}
 
+		// One-shot: the deactivation delay (if any) has run out and the installed
+		// submod is being dropped because its conditions failed. It is spent
+		// for the rest of this clip's play-through. No-op when it was already
+		// marked at its end, or when no one-shot submod is installed here.
+		MarkInstalledOneShotSpent(a_this);
+
 		// NOTE: Do NOT directly erase track filter entries here. The blend-out
 		// logic in HookedActorUpdate handles condition-false deactivation with
 		// a smooth blend. Erasing here would race with and defeat that blend,
@@ -10915,18 +12445,67 @@ namespace
 			// Check if there's a full-body blend entry that needs blend-out
 			RE::TESObjectREFR* blendActor = refr ? refr : RE::PlayerCharacter::GetSingleton();
 			bool startedBlendOut = false;
+			bool keepBlendEntry = false;  // another generator's entry: leave it
+			RE::hkbClipGenerator* keepOwner = nullptr;
+			// Generators of one animation share its binding slot, so a clip can
+			// find a replacement another generator installed. It never played it
+			// (2026-12-16: a run generator idling at zero weight through the sprint
+			// stop faded out of the stop's first frame, the sprint pose, when the
+			// player moved again), so it restores without a fade when it has just
+			// started, or when the replacement is a one-shot whose play is over:
+			// only the generators that joined that play were on its timeline. An
+			// ordinary replacement, or a play still running, fades as before; this
+			// clip may be the one on screen.
+			bool staleAtStart = false;
+			{
+				std::shared_lock smLock(s_activeSubModMutex);
+				staleAtStart = !s_activeSubModMap.contains(a_this);
+			}
+			if (staleAtStart && !ClipActivatedRecently(a_this)) {
+				bool playOver = false;
+				if (SubMod* live = LiveOwnerOfSlotClone(a_this); live && live->IsOneShot()) {
+					std::shared_lock ol(s_oneShotMutex);
+					auto git = s_oneShotGroup.find(live);
+					if (git != s_oneShotGroup.end() && git->second.start >= 0.f) {
+						const float elapsed = s_oneShotGameSeconds.load(std::memory_order_relaxed) - git->second.start;
+						const float limit = git->second.duration > 0.f ? git->second.duration - 1.0f / 30.0f : 0.25f;
+						playOver = !(elapsed >= 0.f && elapsed < limit);
+					}
+				}
+				staleAtStart = playOver;
+			}
 			if (blendActor) {
 				ActorClipKey key{ blendActor, suffix };
 				std::unique_lock fbLock(s_fullBodyBlendMutex);
 				auto it = s_fullBodyBlendMap.find(key);
-				if (it != s_fullBodyBlendMap.end()) {
-					if (it->second.blendingIn) {
+				if (it != s_fullBodyBlendMap.end() && staleAtStart && !it->second.blendingIn && !it->second.blendingOut) {
+					// First Update of a reused generator: the replacement in its slot
+					// was never shown in this play. Restore without a fade below
+					// (the entry is left for the instant-removal step, unless it is
+					// another generator's fade).
+					keepBlendEntry = it->second.ownerClip != a_this;
+					keepOwner = it->second.ownerClip;
+					static std::atomic<int> s_freshLog{ 0 };
+					if (s_freshLog.fetch_add(1, std::memory_order_relaxed) < 20) {
+						logger::info("[OAR] '{}' restored without blend-out on clip {:X} (t={:.3f}): {}",
+							suffix, reinterpret_cast<uintptr_t>(a_this), a_this->GetLocalTime(),
+							"another generator installed it");
+					}
+				} else if (it != s_fullBodyBlendMap.end()) {
+					if (it->second.blendingIn && (it->second.ownerClip != a_this || it->second.original != originalAnim)) {
 						// Another clip with this suffix has conditions=true and is
-						// blending in. Don't interfere — skip this clip's deactivation.
+						// blending in, or this blend-in started from another
+						// replacement (turning it around would fade to vanilla and
+						// pop). Don't interfere: skip this clip's deactivation.
 						startedBlendOut = true;
 					} else if (it->second.blendingOut) {
 						startedBlendOut = true;
 					} else {
+						// Steady state, or this clip's own blend-in cut short (a one-shot
+						// cancelled 6 frames after it started, 2026-12-16). A cut-short
+						// blend-in turns around from its current weight below; skipping
+						// it instead held the replacement until the blend-in finished.
+						const float startAlpha = it->second.blendingIn ? it->second.blendAlpha : 1.0f;
 						// Steady state — start blend-out.
 						// Swap slot to original NOW so Generate outputs original.
 						// The snapshot (captured on first Generate frame) will be replacement.
@@ -10945,14 +12524,21 @@ namespace
 							it->second.blendDuration = blendOutTime;
 							it->second.original = originalAnim;
 							it->second.poseSnapshotValid = false;
+							it->second.snapshotTime = oneShotEndedNow ? tl_oneShotReleaseTime : -1.0f;
 							it->second.ownerClip = a_this;
+							if (startAlpha < 0.999f) {
+								// Start the blend-out at the weight the blend-in reached:
+								// t with 1 - curve(t) == startAlpha.
+								it->second.blendElapsed = InverseBlendCurve(it->second.blendCurve, 1.0f - startAlpha) * blendOutTime;
+								it->second.blendAlpha = startAlpha;
+							}
 							startedBlendOut = true;
 							// Restore slot to original so Generate samples original pose
 							*animSlot = originalAnim;
 							static int s_fbBoLog = 0;
 							if (s_fbBoLog < 10) {
-								logger::info("[OAR] Full-body blend-out started for '{}' (duration={:.2f}s)",
-									suffix, blendOutTime);
+								logger::info("[OAR] Full-body blend-out started for '{}' (duration={:.2f}s) clipGen={:X} t={:.3f}",
+									suffix, blendOutTime, reinterpret_cast<uintptr_t>(a_this), a_this->GetLocalTime());
 								s_fbBoLog++;
 							}
 						} else {
@@ -11018,12 +12604,18 @@ namespace
 						s_ibrRestoreLog++;
 					}
 				}
+				// Kept only while its owner still holds the replacement; a deactivated
+				// owner would leave the entry forever (no blend-in on the next play).
+				if (keepBlendEntry) {
+					std::shared_lock smLock(s_activeSubModMutex);
+					keepBlendEntry = s_activeSubModMap.contains(keepOwner);
+				}
 				// Remove blend entry if present (instant removal) — skip if blending in
 				if (blendActor) {
 					ActorClipKey key{ blendActor, suffix };
 					std::unique_lock fbLock(s_fullBodyBlendMutex);
 					auto it = s_fullBodyBlendMap.find(key);
-					if (it != s_fullBodyBlendMap.end() && !it->second.blendingIn) {
+					if (it != s_fullBodyBlendMap.end() && !it->second.blendingIn && !keepBlendEntry) {
 						s_fullBodyBlendMap.erase(it);
 						s_fullBodyBlendActiveCount.fetch_sub(1, std::memory_order_relaxed);
 					}
@@ -11061,6 +12653,21 @@ namespace
 	void hkbClipGenerator_Deactivate(RE::hkbClipGenerator* a_this, const RE::hkbContext* a_context)
 	{
 		if (a_this) {
+			ForgetClipActivated(a_this);
+			// A steady full-body entry owned by this clip has no one left to
+			// release it; left in place, the next play of the same replacement
+			// found it and got no blend-in.
+			if (s_fullBodyBlendActiveCount.load(std::memory_order_relaxed) > 0) {
+				std::unique_lock fbLock(s_fullBodyBlendMutex);
+				for (auto fit = s_fullBodyBlendMap.begin(); fit != s_fullBodyBlendMap.end();) {
+					if (fit->second.ownerClip == a_this && !fit->second.blendingIn && !fit->second.blendingOut) {
+						fit = s_fullBodyBlendMap.erase(fit);
+						s_fullBodyBlendActiveCount.fetch_sub(1, std::memory_order_relaxed);
+					} else {
+						++fit;
+					}
+				}
+			}
 			s_playerGraphPollGeneration.fetch_add(1, std::memory_order_release);
 			ReleaseIdleStopSuppressionClip(a_this);
 			// Flush a still-pending kActivate log entry BEFORE dropping the
@@ -11211,6 +12818,7 @@ namespace
 				std::unique_lock lock(s_deactDelayMutex);
 				s_deactivationDelay.erase(a_this);
 			}
+			ClearOneShotClip(a_this);
 			// Fire custom "on end" events at deactivation + reset variant state if kOnEachPlay
 			{
 				std::shared_lock smLock(s_activeSubModMutex);
@@ -11287,12 +12895,19 @@ namespace
 					bool fbNeedSnapshot = false;
 					RE::hkaAnimation* fbOrigAnim = nullptr;
 					RE::hkaAnimation* fbRepAnim = nullptr;
+					float fbSnapTime = -1.0f;
 					thread_local std::vector<RE::hkQsTransformRaw> tl_snapshot;
 
 					{
 						std::shared_lock fbLock(s_fullBodyBlendMutex);
 						auto fbIt = s_fullBodyBlendMap.find(fbKey);
-						if (fbIt != s_fullBodyBlendMap.end() && fbIt->second.ownerClip == a_this) {
+						// A one-shot release blend stores per-bone OFFSETS, identical for
+						// every generator of this clip (same files, same times), so it
+						// applies to all of them: two idle generators can hand back on the
+						// same frame (2026-12-15), and the one not owning the entry snapped.
+						if (fbIt != s_fullBodyBlendMap.end() &&
+							(fbIt->second.ownerClip == a_this ||
+							 (fbIt->second.blendingOut && fbIt->second.snapshotTime >= 0.0f && fbIt->second.poseSnapshotValid))) {
 							auto& bs = fbIt->second;
 							fbAlpha = bs.blendAlpha;
 							fbBlendingIn = bs.blendingIn;
@@ -11300,6 +12915,7 @@ namespace
 							fbNeedSnapshot = !bs.poseSnapshotValid;
 							fbOrigAnim = bs.original;
 							fbRepAnim = bs.replacement;
+							fbSnapTime = bs.snapshotTime;
 							if (bs.poseSnapshotValid && !bs.poseSnapshot.empty())
 								tl_snapshot = bs.poseSnapshot;
 						}
@@ -11342,11 +12958,33 @@ namespace
 										RE::hkaAnimation* other = fbBlendingIn ? fbOrigAnim : fbRepAnim;
 										if (saved != other) {
 											*animSlot = other;
+											// Sample the outgoing one-shot at the time it was released, not
+											// the rewound clock (see FullBodyBlendState::snapshotTime).
+											auto* timeSlot = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(a_this) + 0x140);
+											auto* ctrl = static_cast<uint8_t*>(a_this->GetAnimationControlRaw());
+											if (ctrl && IsBadReadPtr(ctrl, 0x18)) ctrl = nullptr;
+											const bool overrideTime = fbBlendingOut && fbSnapTime >= 0.0f;
+											const float savedClipT = *timeSlot;
+											const float savedCtrlT = ctrl ? *reinterpret_cast<float*>(ctrl + 0x10) : 0.0f;
+											if (overrideTime) {
+												*timeSlot = fbSnapTime;
+												if (ctrl) *reinterpret_cast<float*>(ctrl + 0x10) = fbSnapTime;
+											}
 											Hooks::ClipGeneratorHooks::_Generate(a_this, a_context, a_activeChildrenOutput, a_output, a_timeOffset);
+											if (overrideTime) {
+												*timeSlot = savedClipT;
+												if (ctrl) *reinterpret_cast<float*>(ctrl + 0x10) = savedCtrlT;
+											}
 											*animSlot = saved;
 
 											// outputPose now has the "other" pose — store as snapshot
 											tl_snapshot.assign(outputPose, outputPose + numBones);
+											// One-shot release: keep the gap to the live pose instead of
+											// the pose itself (see MakePoseOffset).
+											if (fbBlendingOut && fbSnapTime >= 0.0f) {
+												for (int16_t i = 0; i < numBones; ++i)
+													MakePoseOffset(tl_snapshot[i], tl_livePose[i], tl_snapshot[i]);
+											}
 											{
 												std::unique_lock fbLock2(s_fullBodyBlendMutex);
 												auto fbIt2 = s_fullBodyBlendMap.find(fbKey);
@@ -11361,7 +12999,8 @@ namespace
 
 											static int s_snapLog = 0;
 											if (s_snapLog < 10) {
-												logger::info("[OAR-FullBodyBlend] Snapshot captured: {} bones, in={}", numBones, fbBlendingIn);
+												logger::info("[OAR-FullBodyBlend] Snapshot captured: {} bones, in={} at t={:.3f}", numBones, fbBlendingIn,
+													(fbBlendingOut && fbSnapTime >= 0.0f) ? fbSnapTime : a_this->GetLocalTime());
 												s_snapLog++;
 											}
 										}
@@ -11370,17 +13009,36 @@ namespace
 
 								// Apply blend: lerp live output against frozen snapshot (local copy, safe)
 								if (!tl_snapshot.empty() && static_cast<int16_t>(tl_snapshot.size()) == numBones) {
+									// Contacts both sides share survive the blend (see
+									// ContactBlendScope). Weight toward the snapshot side.
+									ContactBlendScope contacts(a_context ? a_context->character : nullptr,
+										outputPose, numBones, tracksPtr, poseHeader,
+										fbBlendingIn ? (1.0f - fbAlpha) : fbAlpha, clipSuffix.c_str());
 									if (fbBlendingIn) {
 										// snapshot = original (frozen), output = replacement (live)
 										// alpha 0→1: mix from original toward replacement
-										for (int16_t i = 0; i < numBones; ++i)
+										for (int16_t i = 0; i < numBones; ++i) {
+											contacts.Target(i, tl_snapshot[i]);
 											LerpTransform(outputPose[i], tl_snapshot[i], 1.0f - fbAlpha);
+										}
 									} else {
 										// snapshot = replacement (frozen), output = original (live)
-										// alpha 1→0: mix from replacement toward original
-										for (int16_t i = 0; i < numBones; ++i)
-											LerpTransform(outputPose[i], tl_snapshot[i], fbAlpha);
+										// alpha 1→0: mix from replacement toward original.
+										// One-shot release: snapshot holds per-bone offsets
+										// added on top of the live pose, scaled by alpha.
+										if (fbSnapTime >= 0.0f) {
+											for (int16_t i = 0; i < numBones; ++i) {
+												contacts.Offset(i, tl_snapshot[i]);
+												ApplyPoseOffset(outputPose[i], tl_snapshot[i], fbAlpha);
+											}
+										} else {
+											for (int16_t i = 0; i < numBones; ++i) {
+												contacts.Target(i, tl_snapshot[i]);
+												LerpTransform(outputPose[i], tl_snapshot[i], fbAlpha);
+											}
+										}
 									}
+									contacts.Finish();
 
 									static int s_fbApplyLog = 0;
 									if (s_fbApplyLog < 15) {
@@ -12151,6 +13809,11 @@ namespace
 					}
 				}
 
+				// Contacts both sides share survive the blend (see ContactBlendScope).
+				// Off under the native-idle anchor crossfade, which re-blends every bone afterwards.
+				ContactBlendScope contacts(a_context ? a_context->character : nullptr, outputPose,
+					numOutputBones, tracksPtr, poseHeader,
+					(state.standaloneSpecialIdle && filterPtr->nativeIdlePlayback) ? 0.0f : weight, state.suffix.c_str());
 				for (auto& [name, idx] : cr.nameAndIndex) {
 					// Camera motion belongs only to the source clip. Pasting one
 					// absolute cached Camera local into every concurrently generating
@@ -12194,18 +13857,20 @@ namespace
 							}
 						}
 						if (mode == SubMod::TrackFilter::Mode::Override) {
-							LerpTransform(outputPose[idx], rIt->second, weight);
+							contacts.Lerp(idx, rIt->second, weight);
 						} else {
 							auto bIt = state.cachedBaseByName.find(name);
 							if (bIt != state.cachedBaseByName.end()) {
-								BlendAdditiveTransform(outputPose[idx], bIt->second, rIt->second, weight);
+								contacts.BlendAdditive(idx, bIt->second, rIt->second, weight);
 							} else {
-								LerpTransform(outputPose[idx], rIt->second, weight);
+								contacts.Lerp(idx, rIt->second, weight);
 							}
 						}
 					}
 					SetPoseBoneMaskBit(tracksPtr, poseHeader, idx);
 				}
+				for (auto& [pinName, pinIdx] : cr.freezeNameAndIndex) contacts.Pin(pinIdx);  // holds run after
+				contacts.Finish();
 
 				// Frozen bones: hold the captured local (additive clips get the
 				// identity so sway cannot wiggle a frozen bone). Skipped until
@@ -12963,6 +14628,11 @@ namespace
 					state.diagLastDonorT = localTime;
 				}
 
+				// Contacts both sides share survive the blend (see ContactBlendScope).
+				// Off under the native-idle anchor crossfade, which re-blends every bone afterwards.
+				ContactBlendScope contacts(a_context ? a_context->character : nullptr, outputPose,
+					numOutputBones, tracksPtr, poseHeader,
+					(applyToThisClip && !nativeIdleMode) ? weight : 0.0f, state.suffix.c_str());
 				for (auto& [name, idx] : cr.nameAndIndex) {
 					if (idx < 0 || idx >= numOutputBones) continue;
 					const bool isCameraBone = IsTrackFilterCameraBone(name);
@@ -13214,15 +14884,17 @@ namespace
 					// stamp — the native idle owns the 3P pose.
 					if (weight > 0.001f && applyToThisClip) {
 						if (mode == SubMod::TrackFilter::Mode::Override) {
-							LerpTransform(outputPose[idx], repVal, weight);
+							contacts.Lerp(idx, repVal, weight);
 						} else {
-							BlendAdditiveTransform(outputPose[idx], baseVal, repVal, weight);
+							contacts.BlendAdditive(idx, baseVal, repVal, weight);
 						}
 						// Mark this bone as MODIFIED in the pose's bone mask, so the
 						// engine's downstream pose composition honors our write.
 						SetPoseBoneMaskBit(tracksPtr, poseHeader, idx);
 					}
 				}
+				for (auto& [pinName, pinIdx] : cr.freezeNameAndIndex) contacts.Pin(pinIdx);  // holds run after
+				contacts.Finish();
 				if (wantBindingDiag) s_bindingDiagLog++;
 
 				// Right-arm reference tracking (bones NOT in the filter set): the
@@ -13525,6 +15197,11 @@ namespace
 
 			memcpy(outputPose, tl_fullBasePose.data(), numOutputBones * sizeof(RE::hkQsTransformRaw));
 
+			// Contacts both sides share survive the blend (see ContactBlendScope).
+			// Off under the native-idle anchor crossfade, which re-blends every bone afterwards.
+			ContactBlendScope contacts(a_context ? a_context->character : nullptr, outputPose,
+				numOutputBones, tracksPtr, poseHeader,
+				(state2.standaloneSpecialIdle && filterPtr->nativeIdlePlayback) ? 0.0f : weight, state2.suffix.c_str());
 			for (auto& [name, idx] : cr2.nameAndIndex) {
 				if (idx < 0 || idx >= numOutputBones) continue;
 				if (IsTrackFilterCameraBone(name)) {
@@ -13536,14 +15213,16 @@ namespace
 				auto rIt = state2.cachedRepByName.find(name);
 				if (rIt == state2.cachedRepByName.end()) continue;
 				if (mode == SubMod::TrackFilter::Mode::Override) {
-					LerpTransform(outputPose[idx], rIt->second, weight);
+					contacts.Lerp(idx, rIt->second, weight);
 				} else {
 					auto bIt = state2.cachedBaseByName.find(name);
 					if (bIt != state2.cachedBaseByName.end())
-						BlendAdditiveTransform(outputPose[idx], bIt->second, rIt->second, weight);
+						contacts.BlendAdditive(idx, bIt->second, rIt->second, weight);
 				}
 				SetPoseBoneMaskBit(tracksPtr, poseHeader, idx);
 			}
+			for (auto& [pinName, pinIdx] : cr2.freezeNameAndIndex) contacts.Pin(pinIdx);  // holds run after
+			contacts.Finish();
 
 			// Entry/exit anchor crossfade — swap-fallback twin of the direct
 			// source path's block (see nativeAnchorPose).
@@ -13670,6 +15349,11 @@ namespace
 			}
 		}
 
+		// Contacts both sides share survive the blend (see ContactBlendScope).
+		// Off under the native-idle anchor crossfade, which re-blends every bone afterwards.
+		ContactBlendScope contacts(a_context ? a_context->character : nullptr, outputPose,
+			numOutputBones, tracksPtr, poseHeader,
+			(state.standaloneSpecialIdle && filterPtr->nativeIdlePlayback) ? 0.0f : weight, state.suffix.c_str());
 		for (auto& [name, idx] : cr.nameAndIndex) {
 			if (IsTrackFilterCameraBone(name)) continue;
 			if (idx < 0 || idx >= numOutputBones) continue;
@@ -13708,18 +15392,20 @@ namespace
 					}
 				}
 				if (mode == SubMod::TrackFilter::Mode::Override) {
-					LerpTransform(outputPose[idx], rIt->second, weight);
+					contacts.Lerp(idx, rIt->second, weight);
 				} else {
 					auto bIt = state.cachedBaseByName.find(name);
 					if (bIt != state.cachedBaseByName.end()) {
-						BlendAdditiveTransform(outputPose[idx], bIt->second, rIt->second, weight);
+						contacts.BlendAdditive(idx, bIt->second, rIt->second, weight);
 					} else {
-						LerpTransform(outputPose[idx], rIt->second, weight);
+						contacts.Lerp(idx, rIt->second, weight);
 					}
 				}
 			}
 			SetPoseBoneMaskBit(tracksPtr, poseHeader, idx);
 		}
+		for (auto& [pinName, pinIdx] : cr.freezeNameAndIndex) contacts.Pin(pinIdx);  // holds run after
+		contacts.Finish();
 
 		// Frozen bones (see the fast path). nativeIdleMode holds ignore the
 		// blend envelope (see the source path).
@@ -14028,6 +15714,17 @@ namespace
 		}
 	}
 
+	// Arguments of the hooked RunActorUpdates call on OG, captured by
+	// HookedActorUpdateOG and passed on to the original. Until 2026-12-13 the
+	// hook was a no-argument function that called the original with no
+	// arguments, which only worked while nothing ahead of that call touched
+	// rcx, xmm1 or r8. Code added before the call made the original receive a
+	// garbage object pointer and fault at Fallout4.exe+0xF118C3 (write to
+	// 0x8000005A), ending the game with no crash log.
+	static void* s_runActorUpdatesThis = nullptr;
+	static float s_runActorUpdatesDelta = 0.0f;
+	static bool s_runActorUpdatesFlag = false;
+
 	void HookedActorUpdate()
 	{
 		s_currentFrame.fetch_add(1, std::memory_order_relaxed);
@@ -14037,7 +15734,22 @@ namespace
 		// queue (see UpdateHooks::Install), which runs alongside the game's
 		// own actor updates rather than wrapping them.
 		if (Hooks::UpdateHooks::RunActorUpdatesOrig) {
-			Hooks::UpdateHooks::RunActorUpdatesOrig();
+			Hooks::UpdateHooks::RunActorUpdatesOrig(s_runActorUpdatesThis, s_runActorUpdatesDelta, s_runActorUpdatesFlag);
+		}
+
+		// Game time for one-shot expiry: the engine's scaled frame delta, so it
+		// follows slow motion and pauses.
+		if (SubMod::AnyOneShotSubMod().load(std::memory_order_relaxed)) {
+			if (auto* oneShotTimer = RE::BSTimer::GetSingleton()) {
+				const float oneShotDt = oneShotTimer->delta;
+				if (oneShotDt > 0.0f && oneShotDt < 1.0f) {
+					s_oneShotGameSeconds.store(s_oneShotGameSeconds.load(std::memory_order_relaxed) + oneShotDt, std::memory_order_relaxed);
+				}
+			}
+		}
+
+		if (!s_gameFullyLoaded.load(std::memory_order_relaxed)) {
+			DetectWorldEnteredWithoutLoadMessage();
 		}
 
 	// Track-filter bone debug aids (green mesh highlight + 3D name labels).
@@ -14049,6 +15761,11 @@ namespace
 	// (reloads drop sighted state on the same frame the reload clip starts,
 	// so conditions need last-sighted history rather than a live probe).
 	ConditionTracking::TickPlayerAimState();
+
+	// Test-tool condition recording (OAR_RecordConditionsV1). One atomic read
+	// when no recording is running.
+	OARTestExports::TickConditionRecorder();
+	FillPlayerEventNameCache();
 
 		// The Settings "Enabled" box was just unticked on the UI thread:
 		// perform the vanilla restore here on the game thread, outside the
@@ -14079,7 +15796,7 @@ namespace
 		// Enumerate the player's active clips and resolve their real animation
 		// paths — GunMover's per-frame model; must run OUTSIDE the Havok update
 		// cycle (which has just completed) so activeNodes is stable.
-		if (s_gameFullyLoaded.load() && s_lookupBuilt) {
+		if (s_gameFullyLoaded.load() && (s_lookupBuilt || s_clipQueryPollRequested.load(std::memory_order_relaxed))) {
 			PollPlayerGraphClips();
 
 			// Register every loaded (high-process) actor's graph characters in
@@ -15090,6 +16807,11 @@ namespace Hooks
 		{
 			// Check if this is ActionFireEmpty
 			const char* evtStr = a_eventName.c_str();
+			if (evtStr) OARTestExports::NoteAnimEvent(">", evtStr);
+			if (evtStr) {
+				auto* pc = RE::PlayerCharacter::GetSingleton();
+				if (pc && static_cast<RE::IAnimationGraphManagerHolder*>(pc) == a_this) OnOneShotEvent(evtStr);
+			}
 			if (evtStr && _stricmp(evtStr, "ActionFireEmpty") == 0) {
 				// Resolve the actor from the IAnimationGraphManagerHolder pointer.
 				// IAnimationGraphManagerHolder is at offset 0x048 in TESObjectREFR,
@@ -16939,6 +18661,16 @@ namespace Hooks
 		}
 	}
 
+	// OG entry point for the RunActorUpdates call site: same signature as the
+	// function the game meant to call.
+	static void HookedActorUpdateOG(void* a_this, float a_delta, bool a_flag)
+	{
+		s_runActorUpdatesThis = a_this;
+		s_runActorUpdatesDelta = a_delta;
+		s_runActorUpdatesFlag = a_flag;
+		HookedActorUpdate();
+	}
+
 	namespace UpdateHooks
 	{
 		void Install()
@@ -16951,7 +18683,7 @@ namespace Hooks
 				RunActorUpdatesOrig = reinterpret_cast<RunActorUpdatesFn>(
 					trampoline.write_call<5>(
 						Offsets::GetRunActorUpdatesAddr() + Offsets::RunActorUpdates_Offset,
-						reinterpret_cast<uintptr_t>(HookedActorUpdate)
+						reinterpret_cast<uintptr_t>(HookedActorUpdateOG)
 					)
 				);
 				logger::info("[OAR] Actor update hook installed (RunActorUpdates call site)");
@@ -17163,10 +18895,75 @@ namespace Hooks
 // with the same vtable + IsBadReadPtr guards.
 // =============================================================================
 
+bool GetSubModReplacementDuration(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod, float& a_outDuration)
+{
+	if (!a_clip || !a_subMod) return false;
+	std::string suffix;
+	{
+		std::shared_lock lock(s_clipSuffixMutex);
+		auto it = s_clipSuffixCache.find(a_clip);
+		if (it == s_clipSuffixCache.end()) return false;
+		suffix = it->second;
+	}
+	return AnimationCache::GetSingleton()->GetOwnerDuration(suffix, a_subMod, a_outDuration);
+}
+
+static std::atomic<bool> s_eventNameCacheRequested{ false };
+static std::mutex s_eventNameCacheMutex;
+static std::vector<std::string> s_eventNameCache;
+
+void RequestPlayerEventNames()
+{
+	s_eventNameCacheRequested.store(true, std::memory_order_relaxed);
+}
+
+std::vector<std::string> GetPlayerEventNamesSnapshot()
+{
+	std::lock_guard lock(s_eventNameCacheMutex);
+	return s_eventNameCache;
+}
+
+// Game thread, once per request.
+static void FillPlayerEventNameCache()
+{
+	if (!s_eventNameCacheRequested.exchange(false, std::memory_order_relaxed)) return;
+	auto* player = RE::PlayerCharacter::GetSingleton();
+	if (!player) return;
+	std::vector<std::string> all;
+	std::vector<std::string> names;
+	for (uint32_t g = 0; g < 4; ++g) {
+		names.clear();
+		if (CollectGraphEventNames(player, g, names) == 0) continue;
+		all.insert(all.end(), names.begin(), names.end());
+	}
+	auto lessNoCase = [](const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) < 0; };
+	auto sameNoCase = [](const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; };
+	std::sort(all.begin(), all.end(), lessNoCase);
+	all.erase(std::unique(all.begin(), all.end(), sameNoCase), all.end());
+	std::erase_if(all, [](const std::string& n) { return n.empty(); });
+	if (all.empty()) return;  // keep what was cached before
+	std::lock_guard lock(s_eventNameCacheMutex);
+	s_eventNameCache = std::move(all);
+}
+
 size_t CollectActorClipQueryData(RE::TESObjectREFR* a_refr, std::vector<OARClipQueryData>& a_out)
 {
 	a_out.clear();
 	if (!a_refr) return 0;
+
+	// Keep the path poll running from now on. The per-frame poll needs both
+	// the name lookup (never built with zero replacement animations) and the
+	// game-loaded flag (never set when the world was entered without a
+	// kPostLoadGame/kNewGame message, e.g. console "coc" from the main menu).
+	// When either is missing, resolve here: the caller is on the main thread
+	// asking about a live actor, and this walk has the same guards as the
+	// collector below. Forcing the generation makes clips that failed to
+	// resolve on an earlier call retry even though the graph did not change.
+	s_clipQueryPollRequested.store(true, std::memory_order_relaxed);
+	if (!s_gameFullyLoaded.load() || !s_lookupBuilt) {
+		s_playerGraphPollGeneration.fetch_add(1, std::memory_order_release);
+		PollPlayerGraphClips();
+	}
 
 	RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
 	if (!a_refr->GetAnimationGraphManagerImpl(manager) || !manager) return 0;

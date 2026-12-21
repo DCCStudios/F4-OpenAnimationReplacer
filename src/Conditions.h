@@ -126,11 +126,15 @@ class IsSprintingCondition : public ConditionBase
 {
 public:
 	std::string GetName() const override { return "IsSprinting"; }
-	std::string GetDescription() const override { return "Is the actor sprinting?"; }
+	std::string GetDescription() const override { return "Is the actor sprinting? Grace window keeps it true for that many milliseconds after the sprint ends (player only). Put it on the clip the game starts when a sprint ends (for example wpnrunforwardready) to play a sprint-end transition only after a sprint."; }
+	std::string GetParameterString() const override;
+	void DrawEditWidgets(bool& a_dirty) override;
 protected:
 	bool EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const override;
-	void InitializeImpl(const nlohmann::json&) override {}
-	void SerializeImpl(nlohmann::json&) const override {}
+	void InitializeImpl(const nlohmann::json& a_json) override;
+	void SerializeImpl(nlohmann::json& a_json) const override;
+
+	int32_t graceMs = 0;  // extra time the condition stays true after the sprint ends
 };
 
 class IsFirstPersonCondition : public ConditionBase
@@ -338,6 +342,25 @@ private:
 namespace ConditionTracking
 {
 	void TickPlayerAimState();
+}
+
+// Raw readings shared by conditions and the test export OAR_ActorStateV1, so
+// the two cannot disagree.
+namespace ConditionProbes
+{
+	// Engine flags in Actor::niFlags, the bits the console functions
+	// GetPlayerTeammate and IsGuard test.
+	bool HasTeammateFlag(const RE::Actor* a_actor);
+	bool HasGuardFlag(const RE::Actor* a_actor);
+	// Member of CurrentCompanionFaction with rank 0 or higher.
+	bool IsCurrentCompanion(RE::Actor* a_actor);
+	// Drop in game units since the highest point of the current fall; 0 when
+	// the character controller is not in its in-air state.
+	float GetFallDistance(RE::Actor* a_actor);
+	// Forward walk and run speeds from the actor's current max speeds.
+	bool GetWalkRunSpeeds(RE::Actor* a_actor, float& a_walk, float& a_run);
+	// Speed at or above which the engine's IsRunning counts the actor as running.
+	bool GetRunThreshold(RE::Actor* a_actor, float& a_threshold);
 }
 
 class IsADSCondition : public ConditionBase
@@ -568,7 +591,7 @@ class IsRunningCondition : public ConditionBase
 {
 public:
 	std::string GetName() const override { return "IsRunning"; }
-	std::string GetDescription() const override { return "True when the actor is running (not walking or sprinting). Based on movement speed thresholds."; }
+	std::string GetDescription() const override { return "True when the actor is moving on the ground at run speed: not sprinting, not walking, not in the air and not swimming. Uses the engine's own run threshold between the walk and run speeds."; }
 protected:
 	bool EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const override;
 	void InitializeImpl(const nlohmann::json&) override {}
@@ -1133,7 +1156,7 @@ class IsGuardCondition : public ConditionBase
 {
 public:
 	std::string GetName() const override { return "IsGuard"; }
-	std::string GetDescription() const override { return "True if the NPC is flagged as a guard in their AI process data (hostileGuard flag)."; }
+	std::string GetDescription() const override { return "True if the engine flags the actor as a guard, the same test as the console function IsGuard. The game sets it for members of the default guard faction (GuardFaction), which in the base game is Diamond City Security only."; }
 protected:
 	bool EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const override;
 	void InitializeImpl(const nlohmann::json&) override {}
@@ -1284,14 +1307,19 @@ private:
 	mutable std::atomic<RE::BGSKeyword*> cachedKeyword{ nullptr };
 };
 
+// Retired. Kept only so configs that still name it parse: an unknown name is
+// dropped from the condition set, which would make such a submod pass. It is
+// registered hidden (not offered in the editor) and always evaluates false.
 class IsDoingFavorCondition : public ConditionBase
 {
 public:
 	std::string GetName() const override { return "IsDoingFavor"; }
-	std::string GetDescription() const override { return "True when the NPC is performing a favor/command for the player (e.g. 'go here', 'pick that up')."; }
+	std::string GetDescription() const override { return "[RETIRED] Always false. Fallout 4 has no favor state to read. Remove this condition."; }
+	bool IsStub() const override { return true; }
+	std::string GetStubReason() const override { return "Retired: always false"; }
 protected:
-	bool EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const override;
-	void InitializeImpl(const nlohmann::json&) override {}
+	bool EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGenerator*, const SubMod*) const override { return false; }
+	void InitializeImpl(const nlohmann::json&) override;
 	void SerializeImpl(nlohmann::json&) const override {}
 };
 
@@ -1331,7 +1359,7 @@ class FallDistanceCondition : public ConditionBase
 {
 public:
 	std::string GetName() const override { return "FallDistance"; }
-	std::string GetDescription() const override { return "Compares how far the actor has fallen in game units. Uses the 'FallDistance' graph variable. Useful for landing animations."; }
+	std::string GetDescription() const override { return "Compares how far the actor has dropped in the current fall, in game units, measured from the highest point of the fall. 0 on the ground. Useful for landing animations."; }
 	std::string GetParameterString() const override;
 	void DrawEditWidgets(bool& a_dirty) override;
 protected:

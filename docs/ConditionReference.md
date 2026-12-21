@@ -76,8 +76,8 @@ Conditions that reference a specific form use:
 | **IsFemale** | Actor is female | (none) |
 | **IsChild** | Actor is a child | (none) |
 | **IsUnique** | NPC has the Unique flag | (none) |
-| **IsPlayerTeammate** | Actor is a companion/follower | (none) |
-| **IsGuard** | NPC is flagged as a guard | (none) |
+| **IsPlayerTeammate** | Actor is a companion or teammate of the player: the engine teammate flag (`setplayerteammate 1`) or rank 0+ in `CurrentCompanionFaction` | (none) |
+| **IsGuard** | The engine guard flag, same as console `IsGuard`. Set for members of the default guard faction (`GuardFaction`): Diamond City Security in the base game | (none) |
 | **IsGhost** | Actor has the Ghost flag (invulnerable) | (none) |
 | **IsSummoned** | Actor was summoned/conjured | (none) |
 
@@ -90,13 +90,13 @@ Conditions that reference a specific form use:
 | **IsWeaponDrawn** | Weapon is raised and ready | (none) |
 | **IsInCombat** | Actively in combat | (none) |
 | **IsCombatState** | Finer combat state (0=None, 1=Combat, 2=Searching) | Comparison + Numeric |
-| **IsSprinting** | Actor is sprinting | (none) |
-| **IsRunning** | Actor is running (not walking/sprinting) | (none) |
+| **IsSprinting** | Actor is sprinting. `graceMs` keeps it true that long after the sprint ends (player only), for sprint-end transitions | Optional `graceMs` |
+| **IsRunning** | Moving on the ground at run speed (not sprinting, walking, airborne or swimming) | (none) |
 | **IsInAir** | Actor is airborne (jumping/falling) | (none) |
 | **IsSneaking** | Actor is sneaking | (none) |
 | **IsSwimming** | Actor is swimming | (none) |
 | **IsInPowerArmor** | In power armor | (none) |
-| **IsADS** | Aiming down sights | (none) |
+| **IsADS** | Aiming down sights. `graceMs` keeps it true that long after leaving sights (player only) | Optional `graceMs` |
 | **IsAttacking** | In any attack state (melee or gun) | (none) |
 | **IsReloading** | Reloading weapon (gunState == 4) | (none) |
 | **IsFiring** | Firing ranged weapon (gunState 7/8) | (none) |
@@ -105,7 +105,6 @@ Conditions that reference a specific form use:
 | **IsOverEncumbered** | Carry weight exceeds maximum | (none) |
 | **IsTrespassing** | Actor is trespassing | (none) |
 | **IsGreetingPlayer** | NPC is greeting the player | (none) |
-| **IsDoingFavor** | Performing a command for the player | (none) |
 
 ---
 
@@ -201,10 +200,10 @@ Conditions that reference a specific form use:
 
 | Condition | Description | Parameters |
 |-----------|-------------|------------|
-| **AnimTimeRemaining** | Seconds remaining in current clip | Comparison + Numeric |
+| **AnimTimeRemaining** | Seconds remaining, measured against the file this SubMod ships for the clip when it ships one, otherwise the animation in the clip | Comparison + Numeric |
 | **AnimTimeElapsed** | Seconds elapsed since clip started | Comparison + Numeric |
-| **AnimProgress** | Progress ratio (0.0 start, 1.0 end) | Comparison + Numeric |
-| **FallDistance** | Fall distance in game units | Comparison + Numeric |
+| **AnimProgress** | Progress ratio (0.0 start, 1.0 end), measured the same way as AnimTimeRemaining | Comparison + Numeric |
+| **FallDistance** | Drop in game units from the highest point of the current fall; 0 on the ground | Comparison + Numeric |
 
 ---
 

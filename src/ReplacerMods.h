@@ -1,4 +1,7 @@
 #pragma once
+#include <string>
+#include <unordered_set>
+#include <shared_mutex>
 
 #include "Utils.h"
 #include "HavokTypes.h"
@@ -50,6 +53,15 @@ public:
 	bool GetShareRandomResults() const { return shareRandomResults; }
 	bool GetReplaceAnnotations() const { return replaceAnnotations; }
 	bool GetPreserveExtractedMotion() const { return preserveExtractedMotion; }
+	bool IsOneShot() const { return oneShot; }
+	bool GetRestartClipOnRelease() const { return restartClipOnRelease; }
+	const std::string& GetOneShotResetEvent() const { return oneShotResetEvent; }
+	bool GetOneShotAfterEvent() const { return oneShotAfterEvent; }
+	float GetOneShotExpires() const { return oneShotExpires; }
+	const std::string& GetOneShotCancelEvent() const { return oneShotCancelEvent; }
+	const std::string& GetOneShotHoldEvent() const { return oneShotHoldEvent; }
+	const std::string& GetOneShotMinSinceEvent() const { return oneShotMinSinceEvent; }
+	float GetOneShotMinSinceSeconds() const { return oneShotMinSinceSeconds; }
 	// True when the given annotation text must NOT be fired for this SubMod's
 	// replacements. Matches the FULL annotation text case-insensitively (e.g.
 	// "WeaponFire" or "SoundPlay.WPNRifleFire"). suppressAllAnnotations mutes
@@ -98,6 +110,66 @@ public:
 	void SetShareRandomResults(bool a_val) { shareRandomResults = a_val; }
 	void SetReplaceAnnotations(bool a_val) { replaceAnnotations = a_val; }
 	void SetPreserveExtractedMotion(bool a_val) { preserveExtractedMotion = a_val; }
+	void SetOneShot(bool a_val) { oneShot = a_val; if (a_val) AnyOneShotSubMod().store(true, std::memory_order_relaxed); }
+	// True once any submod has had one-shot turned on this session. Lets the
+	// clip Update hook skip the one-shot work entirely for everyone else.
+	void SetRestartClipOnRelease(bool a_val) { restartClipOnRelease = a_val; }
+	void SetOneShotResetEvent(std::string a_val)
+	{
+		oneShotResetEvent = std::move(a_val);
+		if (!oneShotResetEvent.empty()) {
+			std::string lower = oneShotResetEvent;
+			for (auto& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			auto& reg = OneShotEvents();
+			std::unique_lock lock(reg.mutex);
+			reg.names.insert(std::move(lower));
+		}
+	}
+	void SetOneShotAfterEvent(bool a_val) { oneShotAfterEvent = a_val; }
+	void SetOneShotCancelEvent(std::string a_val)
+	{
+		oneShotCancelEvent = std::move(a_val);
+		if (!oneShotCancelEvent.empty()) {
+			std::string lower = oneShotCancelEvent;
+			for (auto& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			auto& reg = OneShotEvents();
+			std::unique_lock lock(reg.mutex);
+			reg.names.insert(std::move(lower));
+		}
+	}
+	void SetOneShotHoldEvent(std::string a_val)
+	{
+		oneShotHoldEvent = std::move(a_val);
+		if (!oneShotHoldEvent.empty()) {
+			std::string lower = oneShotHoldEvent;
+			for (auto& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			auto& reg = OneShotEvents();
+			std::unique_lock lock(reg.mutex);
+			reg.names.insert(std::move(lower));
+		}
+	}
+	void SetOneShotMinTimeSince(std::string a_event, float a_seconds)
+	{
+		oneShotMinSinceEvent = std::move(a_event);
+		oneShotMinSinceSeconds = a_seconds > 0.0f ? a_seconds : 0.0f;
+		if (!oneShotMinSinceEvent.empty()) {
+			std::string lower = oneShotMinSinceEvent;
+			for (auto& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			auto& reg = OneShotEvents();
+			std::unique_lock lock(reg.mutex);
+			reg.names.insert(std::move(lower));
+		}
+	}
+	void SetOneShotExpires(float a_val) { oneShotExpires = a_val > 0.0f ? a_val : 0.0f; }
+	// Lowercased names of every event some one-shot submod is bound to this
+	// session, so the event hooks can ignore all others. Only grows.
+	struct OneShotEventRegistry
+	{
+		std::shared_mutex mutex;
+		std::unordered_set<std::string> names;
+	};
+	static OneShotEventRegistry& OneShotEvents() { static OneShotEventRegistry reg; return reg; }
+	static std::atomic<bool>& AnyOneShotSubMod() { static std::atomic<bool> any{ false }; return any; }
 	void SetDirty(bool a_dirty) { dirty = a_dirty; }
 	void SetConditionSet(std::unique_ptr<ConditionSet> a_set) { conditionSet = std::move(a_set); }
 	void AddReplacementAnimation(ReplacementAnimation* a_anim) { replacementAnimations.push_back(a_anim); }
@@ -119,6 +191,40 @@ public:
 	// replacements are pose-only and inheriting donor root motion would move the
 	// actor. Only a validated hkaDefaultAnimatedReferenceFrame is ever kept.
 	bool preserveExtractedMotion{ false };
+	// One-shot: this SubMod may be installed on a clip at most once per
+	// play-through of that clip (activation to deactivation). OAR releases it
+	// when its own animation reaches its end instead of letting it loop, and
+	// does not choose it again for that clip until the game restarts the clip.
+	// Meant for short transition animations. See the one-shot state in Hooks.cpp.
+	bool oneShot{ false };
+	// One-shot only: when the submod releases at the end of its own animation,
+	// rewind the clip to 0 so the original starts from its first frame.
+	bool restartClipOnRelease{ false };
+	// One-shot only: once played, the submod stays spent on every clip until the
+	// behavior graph sends this event (for example sightedStateExit). Empty =
+	// spent only until the clip it played on restarts.
+	std::string oneShotResetEvent;
+	// false: available, spent after it plays, free again when the event arrives.
+	// true: spent until the event arrives, then plays once ("after:" in config).
+	bool oneShotAfterEvent{ false };
+	// After-event form only: seconds of game time the arming stays valid after
+	// the event. 0 = until it plays.
+	float oneShotExpires{ 0.0f };
+	// Event that ends the current play: every copy releases through the
+	// blend-out, the submod disarms, and generators that start afterwards do
+	// not join (a sprint stop when the player moves again: MoveStart).
+	std::string oneShotCancelEvent;
+	// Event that freezes the current play: every copy stays on the frame the
+	// play had reached when the event arrived, while the game's own transition
+	// fades the clip out (a sprint start the player ends with SprintStop).
+	// Released after one second of game time if the clip is still running.
+	std::string oneShotHoldEvent;
+	// After-event form only: arm only when the arming event came at least
+	// oneShotMinSinceSeconds of game time after oneShotMinSinceEvent. A sprint
+	// stop authored from the full sprint pose skips a sprint the player ended
+	// while the sprint start was still playing.
+	std::string oneShotMinSinceEvent;
+	float oneShotMinSinceSeconds{ 0.0f };
 	// Annotation suppression: config "suppressAnnotations" accepts true (mute
 	// ALL annotations of the replacement file) or an array of annotation names
 	// to mute selectively. Only applies while this SubMod's replacement is

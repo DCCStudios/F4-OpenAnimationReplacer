@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import os
+import queue
 import re
 import shutil
 import sys
+import threading
 import tkinter as tk
 import tkinter.filedialog as fd
 import tkinter.messagebox as mb
@@ -18,6 +21,7 @@ from pathlib import Path
 
 import customtkinter as ctk
 
+from oar_conversion_tool import ba2_write
 from oar_conversion_tool.ba2_io import Ba2Error
 from oar_conversion_tool.engine import (
     JobOptions,
@@ -41,6 +45,54 @@ MUTED = "#8a9a8a"
 DANGER = "#c45c26"
 
 PLUGIN_SUFFIXES = {".esp", ".esm", ".esl"}
+
+# When packing a mod folder directly (no Meshes wrapper), skip these so the
+# output archive/plugin/backups never get swept into the BA2 being written.
+_PACK_SKIP_SUFFIXES = {".ba2", ".esp", ".esm", ".esl", ".bak", ".tmp"}
+
+
+def _is_noncontent_file(path: Path) -> bool:
+    return path.suffix.lower() in _PACK_SKIP_SUFFIXES
+
+
+def _debounce_scrollable(frame, delay_ms: int = 60) -> None:
+    """Make a CTkScrollableFrame resize smoothly instead of lagging.
+
+    CTk rebinds the parent canvas' <Configure> to run _fit_frame_dimensions_to_canvas
+    on EVERY resize event; that resizes the inner frame, which relays out every child
+    panel and redraws each rounded-corner canvas - the cascade that makes dragging the
+    window laggy with a form this large. We replace both the canvas resize handler and
+    the inner-frame scrollregion handler with trailing-edge debounced versions that
+    fire once, after the size settles. Guarded so an unfamiliar CTk version is left
+    untouched rather than broken.
+    """
+    canvas = getattr(frame, "_parent_canvas", None)
+    fit = getattr(frame, "_fit_frame_dimensions_to_canvas", None)
+    if canvas is None or fit is None:
+        return
+    pending: dict[str, object] = {"fit": None, "region": None}
+
+    def _schedule(key, fn):
+        token = pending.get(key)
+        if token is not None:
+            try:
+                frame.after_cancel(token)  # type: ignore[arg-type]
+            except Exception:  # noqa: BLE001
+                pass
+        pending[key] = frame.after(delay_ms, fn)
+
+    def _on_canvas_configure(event):
+        _schedule("fit", lambda e=event: fit(e))
+
+    def _on_inner_configure(_event=None):
+        _schedule("region", lambda: canvas.configure(scrollregion=canvas.bbox("all")))
+
+    try:
+        canvas.bind("<Configure>", _on_canvas_configure)
+        frame.bind("<Configure>", _on_inner_configure)
+    except Exception:  # noqa: BLE001
+        pass
+
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("green")
@@ -293,6 +345,92 @@ class ConfirmDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class ProgressDialog(ctk.CTkToplevel):
+    """A small modal popup with a progress bar, status/detail lines and Cancel.
+
+    Driven entirely from the main thread (the run worker pushes updates through a
+    queue that the app drains and forwards here).
+    """
+
+    def __init__(self, master, title="Running", on_cancel=None):
+        super().__init__(master)
+        self.title(title)
+        self.geometry("560x190")
+        self.resizable(False, False)
+        self.configure(fg_color=BG)
+        self._on_cancel = on_cancel
+        self.protocol("WM_DELETE_WINDOW", self._cancel)  # window X = cancel
+
+        self._status = ctk.CTkLabel(
+            self, text="Starting…", font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=TEXT, anchor="w")
+        self._status.pack(fill="x", anchor="w", padx=16, pady=(16, 4))
+        self._bar = ctk.CTkProgressBar(self, width=520)
+        self._bar.set(0)
+        self._bar.pack(padx=16, pady=4)
+        self._detail = ctk.CTkLabel(
+            self, text="", font=ctk.CTkFont(size=11), text_color=MUTED,
+            anchor="w", justify="left", wraplength=520)
+        self._detail.pack(fill="x", anchor="w", padx=16, pady=(4, 8))
+        self._cancel_btn = ctk.CTkButton(
+            self, text="Cancel", width=110, command=self._cancel,
+            fg_color=DANGER, hover_color="#d46c36")
+        self._cancel_btn.pack(pady=(0, 12))
+
+        self.transient(master)
+        self.update_idletasks()
+        self._center_on(master)
+        try:
+            self.grab_set()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _center_on(self, master) -> None:
+        try:
+            mx, my = master.winfo_rootx(), master.winfo_rooty()
+            mw, mh = master.winfo_width(), master.winfo_height()
+            w, h = self.winfo_width(), self.winfo_height()
+            self.geometry(f"+{mx + (mw - w) // 2}+{my + (mh - h) // 3}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _cancel(self) -> None:
+        if self._on_cancel is not None:
+            self._on_cancel()
+        try:
+            self._cancel_btn.configure(text="Cancelling…", state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_progress(self, fraction: float) -> None:
+        try:
+            self._bar.set(max(0.0, min(1.0, fraction)))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_status(self, text: str) -> None:
+        try:
+            self._status.configure(text=text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_detail(self, text: str) -> None:
+        try:
+            self._detail.configure(text=text[:200])
+        except Exception:  # noqa: BLE001
+            pass
+
+    def finish(self) -> None:
+        try:
+            self.grab_release()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class OARConversionApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
@@ -318,6 +456,9 @@ class OARConversionApp(ctk.CTk):
 
         # Queued jobs, each a full JobOptions snapshot
         self.queue: list[JobOptions] = []
+
+        # True while a run is executing on the background worker thread.
+        self._running = False
 
         # Session log file (also mirrored in the on-screen textbox)
         self.log_path = self._open_log_file()
@@ -374,6 +515,7 @@ class OARConversionApp(ctk.CTk):
         # Scrollable form area; log stays pinned at the bottom of the window
         body = ctk.CTkScrollableFrame(self, fg_color=BG)
         body.pack(fill="both", expand=True, padx=6, pady=1)
+        _debounce_scrollable(body)
 
         # --- Current job inputs ---
         inputs = ctk.CTkFrame(body, fg_color=PANEL, corner_radius=8)
@@ -450,6 +592,55 @@ class OARConversionApp(ctk.CTk):
             variable=self.keep_dest,
             fg_color=ACCENT,
         ).pack(side="left")
+
+        # BA2 packing, right under the destination path. When enabled, running the
+        # queue packs each job's output into the BA2 in its destination - convert
+        # and pack in one pass; no separate button.
+        ba2row = ctk.CTkFrame(destf, fg_color="transparent")
+        ba2row.pack(fill="x", padx=10, pady=1)
+        self.pack_enabled = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            ba2row, text="Pack into BA2 on run", variable=self.pack_enabled,
+            command=self._sync_pack_controls, fg_color=ACCENT,
+        ).pack(side="left")
+        self.pack_compress = ctk.BooleanVar(value=True)
+        self.pack_compress_cb = ctk.CTkCheckBox(
+            ba2row, text="Compress", variable=self.pack_compress, fg_color=ACCENT)
+        self.pack_compress_cb.pack(side="left", padx=(16, 0))
+        self.pack_delete_loose = ctk.BooleanVar(value=False)
+        self.pack_delete_cb = ctk.CTkCheckBox(
+            ba2row, text="Delete loose after", variable=self.pack_delete_loose, fg_color=DANGER)
+        self.pack_delete_cb.pack(side="left", padx=12)
+
+        ba2row2 = ctk.CTkFrame(destf, fg_color="transparent")
+        ba2row2.pack(fill="x", padx=10, pady=1)
+        ctk.CTkLabel(ba2row2, text="Target BA2").pack(side="left")
+        self.pack_target_var = ctk.StringVar(value="")
+        self.pack_target_entry = ctk.CTkEntry(ba2row2, textvariable=self.pack_target_var)
+        self.pack_target_entry.pack(side="left", fill="x", expand=True, padx=6)
+        self.pack_target_btn = ctk.CTkButton(
+            ba2row2, text="BA2…", width=70, command=self._browse_pack_target,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER)
+        self.pack_target_btn.pack(side="left")
+        self.pack_target_clear = ctk.CTkButton(
+            ba2row2, text="Clear", width=60, command=self._clear_pack_target,
+            fg_color="#3a3f3a", hover_color="#4a504a")
+        self.pack_target_clear.pack(side="left", padx=6)
+
+        self.pack_help = ctk.CTkLabel(
+            destf,
+            text=(
+                "When on, each job also packs its destination's Meshes tree into a BA2 so OAR "
+                "loads it directly. Leave Target BA2 blank to auto-use the '- Main.ba2' in the "
+                "destination (or create '<Plugin> - Main.ba2'); or pick/name an exact file with "
+                "BA2… (existing = merge, new = create). Loose files override a BA2 - tick "
+                "'Delete loose after' to activate it. Runs with Confirm & Run Queue / Run Current."
+            ),
+            text_color=MUTED, font=ctk.CTkFont(size=11), justify="left", anchor="w",
+            wraplength=1000,
+        )
+        self.pack_help.pack(fill="x", padx=10, pady=(0, 1))
+        self._sync_pack_controls()
 
         nrow = ctk.CTkFrame(destf, fg_color="transparent")
         nrow.pack(fill="x", padx=10, pady=(1, 6))
@@ -555,6 +746,7 @@ class OARConversionApp(ctk.CTk):
 
         self.roots_frame = ctk.CTkScrollableFrame(rootsf, height=90, fg_color="#1e221e")
         self.roots_frame.pack(fill="x", padx=10, pady=(1, 6))
+        _debounce_scrollable(self.roots_frame)
 
         # --- Queue actions ---
         qact = ctk.CTkFrame(body, fg_color=PANEL, corner_radius=8)
@@ -592,6 +784,7 @@ class OARConversionApp(ctk.CTk):
 
         self.queue_frame = ctk.CTkScrollableFrame(queuef, height=80, fg_color="#1e221e")
         self.queue_frame.pack(fill="x", padx=10, pady=(1, 3))
+        _debounce_scrollable(self.queue_frame)
         self.queue_select_vars: list[ctk.BooleanVar] = []
 
         qrun = ctk.CTkFrame(queuef, fg_color="transparent")
@@ -906,6 +1099,172 @@ class OARConversionApp(ctk.CTk):
         self._render_roots()
         self._refresh_inputs_label()
         self._sync_esp_controls()
+
+    # ------------------------------------------------------------------
+    # BA2 packing (runs as part of the queue when enabled)
+    # ------------------------------------------------------------------
+
+    def _sync_pack_controls(self) -> None:
+        """Grey the BA2 sub-controls unless BA2 packing is enabled."""
+        on = bool(self.pack_enabled.get())
+        state = "normal" if on else "disabled"
+        for name in ("pack_compress_cb", "pack_delete_cb", "pack_target_entry",
+                     "pack_target_btn", "pack_target_clear"):
+            widget = getattr(self, name, None)
+            try:
+                if widget is not None:
+                    widget.configure(state=state)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _browse_pack_target(self) -> None:
+        initial = self.dest_var.get().strip() or None
+        p = fd.asksaveasfilename(
+            title="Target BA2 (pick an existing one to merge, or type a new name)",
+            defaultextension=".ba2",
+            filetypes=[("BA2 archives", "*.ba2")],
+            initialdir=initial,
+            confirmoverwrite=False,  # picking an existing BA2 means "merge", not overwrite
+        )
+        if p:
+            self.pack_target_var.set(p)
+
+    def _clear_pack_target(self) -> None:
+        self.pack_target_var.set("")
+
+    def _find_existing_ba2(self, dest_dir: Path, plugin_stem: str | None) -> Path | None:
+        """An existing BA2 in dest_dir to merge into, or None to create fresh.
+
+        Prefers '<plugin> - Main.ba2', then any single '- Main.ba2', then a single
+        '.ba2'. Ignores our own .bak/.tmp. Ambiguous folders (several candidates)
+        return None so a fresh, correctly-named archive is created instead.
+        """
+        candidates = [p for p in dest_dir.glob("*.ba2")
+                      if p.is_file() and not p.name.lower().endswith((".bak", ".tmp"))]
+        if not candidates:
+            return None
+        if plugin_stem:
+            want = f"{plugin_stem} - main.ba2".lower()
+            for p in candidates:
+                if p.name.lower() == want:
+                    return p
+        mains = [p for p in candidates if p.name.lower().endswith(" - main.ba2")]
+        if len(mains) == 1:
+            return mains[0]
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+
+    def _plugin_stem_for(self, dest_dir: Path, esp_path: Path | None) -> str | None:
+        """Best base name for the BA2: a plugin in the destination, else the job's ESP."""
+        for pattern in ("*.esp", "*.esm", "*.esl"):
+            for plugin in sorted(dest_dir.glob(pattern)):
+                if plugin.is_file():
+                    return plugin.stem
+        if esp_path is not None:
+            return esp_path.stem
+        return None
+
+    def _pack_job(self, dest_dir: Path, esp_path: Path | None, *,
+                  compress: bool, delete_loose: bool, target: str, log=None) -> bool:
+        """Pack dest_dir's Meshes tree into the BA2 there. Returns True on success.
+
+        Settings are passed in (snapshotted on the main thread) so this can run on
+        the run worker without touching Tk. `log` is the thread-safe logger; it
+        defaults to the direct logger for a main-thread call. Merges into an
+        existing '- Main.ba2' (or the chosen target) if present, otherwise creates
+        '<plugin> - Main.ba2'. Verified before replacing; existing archive is
+        backed up first.
+        """
+        log = log or self._log
+        meshes = self._find_meshes_dir(dest_dir)
+        if meshes is None:
+            log(f"BA2: no Meshes folder in {dest_dir}; nothing to pack.")
+            return True  # not a failure - just nothing to do
+        if meshes.name.lower().endswith(".mohidden"):
+            log(f"BA2: source tree is MO2-hidden ({meshes.name}); packing as Meshes\\")
+
+        plugin_stem = self._plugin_stem_for(dest_dir, esp_path)
+        try:
+            typed_target = target.strip()
+            if typed_target:
+                # An explicit target file overrides the auto-resolve. Existing file
+                # -> merge into it; a new path -> create it there.
+                out_path = Path(typed_target)
+                if out_path.suffix.lower() != ".ba2":
+                    out_path = out_path.with_suffix(".ba2")
+                if out_path.is_file():
+                    log(f"BA2: merging into chosen {out_path.name} …")
+                    builder = ba2_write.merge_into_existing(out_path, {}, compress=compress)
+                else:
+                    log(f"BA2: creating chosen {out_path.name} …")
+                    builder = ba2_write.Ba2Builder(compress=compress)
+            else:
+                existing = self._find_existing_ba2(dest_dir, plugin_stem)
+                if existing is not None:
+                    out_path = existing
+                    log(f"BA2: merging into existing {existing.name} …")
+                    builder = ba2_write.merge_into_existing(existing, {}, compress=compress)
+                else:
+                    name = f"{plugin_stem} - Main" if plugin_stem else f"{dest_dir.name} - Main"
+                    out_path = dest_dir / f"{name}.ba2"
+                    log(f"BA2: creating {out_path.name} …")
+                    builder = ba2_write.Ba2Builder(compress=compress)
+
+            added = builder.add_tree(meshes, prefix="Meshes")
+            log(f"BA2: {added} file(s) from {meshes.name}\\")
+            if added == 0:
+                log("BA2: nothing under Meshes to pack; skipped.")
+                return True
+
+            tmp_out = out_path.with_name(out_path.name + ".tmp")
+            builder.write(tmp_out)
+            info = ba2_write.parse_ba2(tmp_out)
+            if len(info.entries) != len(builder):
+                tmp_out.unlink(missing_ok=True)
+                raise ba2_write.Ba2Error(
+                    f"verification failed: wrote {len(builder)} but re-read {len(info.entries)}")
+            if out_path.exists():
+                backup = out_path.with_name(out_path.name + ".bak")
+                shutil.copy2(out_path, backup)
+                log(f"  backed up existing archive -> {backup.name}")
+                out_path.unlink()
+            shutil.move(str(tmp_out), str(out_path))
+            log(f"BA2: wrote {out_path.name} ({len(builder)} files, verified)")
+
+            if delete_loose:
+                shutil.rmtree(meshes)
+                log(f"  deleted loose {meshes.name}\\ - the BA2 now takes effect")
+            else:
+                log("  loose Meshes kept; they override the BA2 until removed.")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log(f"BA2 ERROR: {exc}")
+            return False
+
+    def _find_meshes_dir(self, src_dir: Path) -> Path | None:
+        """The Meshes tree under src_dir, or src_dir itself if it is one. None if neither.
+
+        Also recognises MO2's hidden rename 'Meshes.mohidden' - a converted output
+        folder whose Meshes tree the user hid in MO2 to swap it for a BA2. A plain
+        'Meshes' is preferred when both are present. It is always packed under the
+        real 'Meshes\\' prefix regardless of the folder's on-disk name.
+        """
+        meshes_names = ("meshes", "meshes.mohidden")
+        if not src_dir.is_dir():
+            return None
+        if src_dir.name.lower() in meshes_names:
+            return src_dir
+        hidden: Path | None = None
+        for child in src_dir.iterdir():
+            if not child.is_dir():
+                continue
+            low = child.name.lower()
+            if low == "meshes":
+                return child
+            if low == "meshes.mohidden":
+                hidden = child
+        return hidden
 
     def _browse_dest(self) -> None:
         p = fd.askdirectory(title="Destination folder for this job")
@@ -1225,6 +1584,9 @@ class OARConversionApp(ctk.CTk):
         return bool(dlg.result)
 
     def _confirm_and_run_jobs(self, jobs: list[JobOptions], title: str) -> None:
+        if self._running:
+            mb.showinfo("Busy", "A run is already in progress. Wait for it to finish or Cancel it.")
+            return
         if not jobs:
             mb.showerror("Nothing to run", "No jobs to run.")
             return
@@ -1337,35 +1699,119 @@ class OARConversionApp(ctk.CTk):
                         return
                     opts.overwrite = True
 
-        self._log(f"=== {title} ({len(jobs)} job(s)) ===")
-        failures = 0
-        for i, opts in enumerate(jobs):
-            self._log(f"--- Running job #{i + 1}/{len(jobs)} ---")
-            result = run_job(opts, log=self._log)
-            if result.errors:
-                failures += 1
-                self._log(f"Job #{i + 1} finished with errors.")
-            else:
-                self._log(f"Job #{i + 1} completed.")
+        # Everything above ran on the main thread (previews, confirmations). The
+        # jobs themselves run on a worker so the UI stays responsive; a progress
+        # popup shows status and offers Cancel.
+        self._start_async_run(jobs, title)
 
-        # Session option: wipe BA2_Extracted/ only after every job in this run has finished.
-        if self.clear_cache_after.get():
-            self._clear_ba2_cache()
+    def _start_async_run(self, jobs: list[JobOptions], title: str) -> None:
+        # Snapshot all UI settings here, on the main thread - the worker must not
+        # read Tk variables (Tcl is not thread-safe).
+        pack = bool(self.pack_enabled.get())
+        pack_opts = dict(
+            compress=bool(self.pack_compress.get()),
+            delete_loose=bool(self.pack_delete_loose.get()),
+            target=self.pack_target_var.get().strip(),
+        )
+        # Applied on the main thread in _finish_async_run - _clear_ba2_cache touches
+        # Tk, so it must not run on the worker.
+        self._pending_clear_cache = bool(self.clear_cache_after.get())
+        total = len(jobs)
 
-        if failures:
-            mb.showerror("Finished with errors", f"{failures} of {len(jobs)} job(s) failed. See log.")
-        else:
-            self._log("All jobs completed successfully.")
+        self._running = True
+        events: queue.Queue = queue.Queue()
+        cancel = threading.Event()
+        popup = ProgressDialog(self, title=title, on_cancel=cancel.set)
+        self._log(f"=== {title} ({total} job(s)){' + BA2 packing' if pack else ''} ===")
 
-    def _run_current(self) -> None:
-        opts = self._ensure_roots_for_preview(self._job_options())
-        self._confirm_and_run_jobs([opts], "Confirm & Run Current")
-        # run_job may have deleted opts.ba2_extract_dir (same folder the form still
-        # references); forget it here so the form does not point at a removed directory.
+        def emit(msg: str) -> None:
+            events.put(("log", msg))
+
+        def worker() -> None:
+            failed = 0
+            for i, opts in enumerate(jobs):
+                if cancel.is_set():
+                    emit(f"Cancelled before job #{i + 1}.")
+                    break
+                src = (opts.ba2_path.name if opts.ba2_path
+                       else (opts.source_dirs[0].name if opts.source_dirs else "job"))
+                events.put(("progress", i, total, f"Job {i + 1}/{total}: {src}"))
+                emit(f"--- Running job #{i + 1}/{total} ---")
+                try:
+                    result = run_job(opts, log=emit)
+                except Exception as exc:  # noqa: BLE001
+                    failed += 1
+                    emit(f"Job #{i + 1} crashed: {exc}")
+                    continue
+                if result.errors:
+                    failed += 1
+                    emit(f"Job #{i + 1} finished with errors.")
+                    continue
+                emit(f"Job #{i + 1} completed.")
+                if pack and opts.destination is not None:
+                    ok = self._pack_job(Path(opts.destination), opts.esp_path,
+                                        log=emit, **pack_opts)
+                    if not ok:
+                        failed += 1
+                        emit(f"Job #{i + 1} BA2 packing failed.")
+                events.put(("progress", i + 1, total, f"Job {i + 1}/{total} done"))
+            events.put(("done", failed, cancel.is_set()))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(50, lambda: self._pump_run(events, popup, total))
+
+    def _pump_run(self, events: queue.Queue, popup: ProgressDialog, total: int) -> None:
+        """Drain worker events on the main thread and update the log + popup."""
+        try:
+            while True:
+                item = events.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._log(item[1])
+                    popup.set_detail(item[1])
+                elif kind == "progress":
+                    done, tot, label = item[1], item[2], item[3]
+                    popup.set_progress(done / tot if tot else 0.0)
+                    popup.set_status(label)
+                elif kind == "done":
+                    self._finish_async_run(popup, total, failed=item[1], cancelled=item[2])
+                    return
+        except queue.Empty:
+            pass
+        self.after(50, lambda: self._pump_run(events, popup, total))
+
+    def _finish_async_run(self, popup: ProgressDialog, total: int, *,
+                          failed: int, cancelled: bool) -> None:
+        popup.finish()
+        self._running = False
+        # Session 'clear BA2 cache after jobs' - run here on the main thread since it
+        # logs and touches the form.
+        if getattr(self, "_pending_clear_cache", False):
+            self._pending_clear_cache = False
+            try:
+                self._clear_ba2_cache()
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"Cache clear failed: {exc}")
+        # The current-job form may reference a BA2 extraction folder that run_job
+        # deleted; forget it so the form doesn't point at a removed directory.
         if self.ba2_extract_dir is not None and not self.ba2_extract_dir.exists():
             self.ba2_path = None
             self.ba2_extract_dir = None
             self._refresh_inputs_label()
+        if cancelled:
+            self._log("Run cancelled.")
+            mb.showinfo("Cancelled",
+                        "Run cancelled. Finished jobs are done; the rest were skipped.")
+        elif failed:
+            mb.showerror("Finished with errors",
+                         f"{failed} of {total} job(s) failed. See log.")
+        else:
+            self._log("All jobs completed successfully.")
+            mb.showinfo("Done", f"All {total} job(s) completed.")
+
+    def _run_current(self) -> None:
+        opts = self._ensure_roots_for_preview(self._job_options())
+        self._confirm_and_run_jobs([opts], "Confirm & Run Current")
 
     def _run_queue(self) -> None:
         if not self.queue:

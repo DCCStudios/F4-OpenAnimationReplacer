@@ -293,7 +293,10 @@ namespace Parsing
 				if (std::filesystem::exists(looseModPath)) continue;
 
 				try {
-					auto mod = ParseReplacerMod(std::filesystem::path(modPrefix),
+					// Anchor the virtual path under Data. A bare "meshes\..." path is relative
+					// to the game root (the working directory), so Author-mode saves landed in
+					// <game>\meshes\... and were read back from there as a loose override.
+					auto mod = ParseReplacerMod(meshesPath.parent_path() / std::filesystem::path(modPrefix),
 						std::filesystem::path(meshesRel), &archiveIndex);
 					if (mod && !mod->GetSubMods().empty()) {
 						for (const auto& sub : mod->GetSubMods()) {
@@ -401,7 +404,9 @@ namespace Parsing
 				if (looseSubModNames.contains(subName)) continue;  // loose already built it
 
 				// Virtual submod path = the archived config path minus "\config.json".
-				const std::filesystem::path virtualSubPath = std::filesystem::path(cfgPath).parent_path();
+				// Anchored under Data for the same reason as the archive-only mod path.
+				const std::filesystem::path virtualSubPath =
+					std::filesystem::current_path() / "Data" / std::filesystem::path(cfgPath).parent_path();
 				try {
 					auto subMod = ParseSubMod(virtualSubPath, a_meshesPrefix, mod.get(), a_archiveIndex);
 					if (subMod) {
@@ -762,6 +767,34 @@ namespace Parsing
 		if (json.contains("shareRandomResults")) a_subMod->SetShareRandomResults(json["shareRandomResults"].get<bool>());
 		if (json.contains("replaceAnnotations")) a_subMod->SetReplaceAnnotations(json["replaceAnnotations"].get<bool>());
 		if (json.contains("preserveExtractedMotion")) a_subMod->SetPreserveExtractedMotion(json["preserveExtractedMotion"].get<bool>());
+		// oneShot: true = play once per start of the clip; an event name = play
+		// once until the behavior graph sends that event (for example
+		// "sightedStateExit"). false or "" = off.
+		if (json.contains("oneShot")) {
+			const auto& os = json["oneShot"];
+			if (os.is_boolean()) {
+				a_subMod->SetOneShot(os.get<bool>());
+				a_subMod->SetOneShotResetEvent("");
+				a_subMod->SetOneShotAfterEvent(false);
+			} else if (os.is_string()) {
+				auto ev = os.get<std::string>();
+				// "after:Name" = spent until the event arrives, then once.
+				const bool after = ev.size() > 6 && _strnicmp(ev.c_str(), "after:", 6) == 0;
+				if (after) ev.erase(0, 6);
+				a_subMod->SetOneShot(!ev.empty());
+				a_subMod->SetOneShotAfterEvent(after && !ev.empty());
+				a_subMod->SetOneShotResetEvent(ev);
+			}
+		}
+		if (json.contains("restartClipOnRelease")) a_subMod->SetRestartClipOnRelease(json["restartClipOnRelease"].get<bool>());
+		if (json.contains("oneShotExpires") && json["oneShotExpires"].is_number()) a_subMod->SetOneShotExpires(json["oneShotExpires"].get<float>());
+		if (json.contains("oneShotCancel") && json["oneShotCancel"].is_string()) a_subMod->SetOneShotCancelEvent(json["oneShotCancel"].get<std::string>()); if (json.contains("oneShotHold") && json["oneShotHold"].is_string()) a_subMod->SetOneShotHoldEvent(json["oneShotHold"].get<std::string>());
+		if (json.contains("oneShotMinTimeSince") && json["oneShotMinTimeSince"].is_object()) {
+			const auto& ms = json["oneShotMinTimeSince"];
+			if (ms.contains("event") && ms["event"].is_string() && ms.contains("seconds") && ms["seconds"].is_number())
+				a_subMod->SetOneShotMinTimeSince(ms["event"].get<std::string>(), ms["seconds"].get<float>());
+		}
+		if (json.contains("oneShotResetEvent") && json["oneShotResetEvent"].is_string() && a_subMod->IsOneShot()) a_subMod->SetOneShotResetEvent(json["oneShotResetEvent"].get<std::string>());  // older spelling
 
 		// "suppressAnnotations": true mutes ALL annotations of the replacement
 		// file; an array of strings mutes only those (case-insensitive, full
@@ -928,6 +961,34 @@ namespace Parsing
 		if (json.contains("replaceOnEcho")) a_subMod->SetReplaceOnEcho(json["replaceOnEcho"].get<bool>());
 		if (json.contains("replaceAnnotations")) a_subMod->SetReplaceAnnotations(json["replaceAnnotations"].get<bool>());
 		if (json.contains("preserveExtractedMotion")) a_subMod->SetPreserveExtractedMotion(json["preserveExtractedMotion"].get<bool>());
+		// oneShot: true = play once per start of the clip; an event name = play
+		// once until the behavior graph sends that event (for example
+		// "sightedStateExit"). false or "" = off.
+		if (json.contains("oneShot")) {
+			const auto& os = json["oneShot"];
+			if (os.is_boolean()) {
+				a_subMod->SetOneShot(os.get<bool>());
+				a_subMod->SetOneShotResetEvent("");
+				a_subMod->SetOneShotAfterEvent(false);
+			} else if (os.is_string()) {
+				auto ev = os.get<std::string>();
+				// "after:Name" = spent until the event arrives, then once.
+				const bool after = ev.size() > 6 && _strnicmp(ev.c_str(), "after:", 6) == 0;
+				if (after) ev.erase(0, 6);
+				a_subMod->SetOneShot(!ev.empty());
+				a_subMod->SetOneShotAfterEvent(after && !ev.empty());
+				a_subMod->SetOneShotResetEvent(ev);
+			}
+		}
+		if (json.contains("restartClipOnRelease")) a_subMod->SetRestartClipOnRelease(json["restartClipOnRelease"].get<bool>());
+		if (json.contains("oneShotExpires") && json["oneShotExpires"].is_number()) a_subMod->SetOneShotExpires(json["oneShotExpires"].get<float>());
+		if (json.contains("oneShotCancel") && json["oneShotCancel"].is_string()) a_subMod->SetOneShotCancelEvent(json["oneShotCancel"].get<std::string>()); if (json.contains("oneShotHold") && json["oneShotHold"].is_string()) a_subMod->SetOneShotHoldEvent(json["oneShotHold"].get<std::string>());
+		if (json.contains("oneShotMinTimeSince") && json["oneShotMinTimeSince"].is_object()) {
+			const auto& ms = json["oneShotMinTimeSince"];
+			if (ms.contains("event") && ms["event"].is_string() && ms.contains("seconds") && ms["seconds"].is_number())
+				a_subMod->SetOneShotMinTimeSince(ms["event"].get<std::string>(), ms["seconds"].get<float>());
+		}
+		if (json.contains("oneShotResetEvent") && json["oneShotResetEvent"].is_string() && a_subMod->IsOneShot()) a_subMod->SetOneShotResetEvent(json["oneShotResetEvent"].get<std::string>());  // older spelling
 		if (json.contains("suppressAnnotations")) {
 			const auto& sa = json["suppressAnnotations"];
 			if (sa.is_boolean()) {

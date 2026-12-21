@@ -382,10 +382,132 @@ OAR also scans `Actors/<race>/Character/Animations/` and, if needed, all of `Dat
 | `playOnceFullBody` | bool | false | Keep vanilla triggers until anim completes (state machine exit). Prefer this for clips whose behavior graph needs its own exit signal |
 | `leafMatching` | bool | false | Match by **filename alone**, ignoring the folder path — and **outrank** exact-path submods whenever this submod's conditions pass. One `wpnmelee.hkx` here covers *every* weapon's `WPNMelee` clip, so a single conditioned submod replaces what would otherwise need a mirrored submod per weapon folder. When conditions fail, normal path matching applies untouched. Gate it with conditions: unconditioned, it claims every clip sharing the filename |
 | `deactivationDelay` | float | 0 | Seconds to hold replacement after conditions fail |
+| `oneShot` | bool or string | false | Play once and release at the end of the replacement's own animation (no loop, no `deactivationDelay` wait). `true` = once per start of the replaced clip. `"EventName"` = once, then spent until the behavior graph event arrives. `"after:EventName"` = spent until the event arrives, then once. Events are heard for the player only; on other actors an event form behaves like `true`. See [Transition animations](#transition-animations) |
+| `restartClipOnRelease` | bool | false | With `oneShot`: when the replacement releases at the end of its own animation, rewind the clip to 0 so the original starts from its first frame |
+| `oneShotExpires` | float | 0 | With `"after:EventName"`: seconds of game time the SubMod stays armed after the event. 0 = until it plays |
+| `oneShotCancel` | string | -- | With `oneShot`: a behavior graph event that ends the current play. Every copy releases through `customBlendOutTime`, the SubMod disarms until its `oneShot` event comes again, and clips that start afterwards play the original. Player only, like the `oneShot` events |
+| `oneShotHold` | string | -- | With an event-bound `oneShot`: a behavior graph event that freezes the current play. Every copy stays on the frame the play had reached when the event arrived, while the game's own transition fades the clip out. The play is released after one second of game time if the clip is still running. Use it only on clips the game fades out: a generator the game reuses for its next state, such as the run clip when the player moves again, stays frozen while it plays. |
+| `oneShotMinTimeSince` | object | -- | With `"after:EventName"`: `{ "event": "OtherEvent", "seconds": 0.35 }` arms the SubMod only when its event came at least that many game seconds after `OtherEvent`. Compares the two event times, so every clip that joins the play gets the same answer |
 | `conditions` | array | `[]` | AND list; empty = always match |
 | `variants` | object | -- | Variant selection settings (see below) |
 | `trackFilter` | object | disabled | Partial-body bone override |
 | `eventsOnStart` / `eventsOnEnd` | string[] | `[]` | Custom behavior graph events |
+
+### Transition animations
+
+OAR chooses replacements when the game starts a clip. It cannot insert a clip of its own, so a transition must replace a clip the game starts at that moment. Three cases were measured in first person on OG 1.10.163 with a rifle:
+
+| Transition | Clip the game starts | Put the transition at |
+|---|---|---|
+| Aim in | the sighted idle | `<weapon>\wpnidlesighted.hkx` |
+| Sprint start | the sprint loop | `<weapon>\wpnsprint.hkx` |
+| Sprint end (still moving) | the run clip | `<weapon>\wpnrunforwardready.hkx` |
+
+#### Aim in or sprint start
+
+```json
+{
+  "name": "Aim-in transition",
+  "priority": 2000,
+  "interruptible": true,
+  "oneShot": true,
+  "deactivationDelay": 0,
+  "conditions": []
+}
+```
+
+- The transition plays once when the clip starts. OAR releases it one frame before its own animation ends, so it never loops or shows its first frame again.
+- After the release the original clip continues from the clip's current time. It does not restart from 0.
+- The SubMod is not chosen again for that clip until the game restarts the clip, so the transition does not replay each time a long idle loops. Aiming again plays it again.
+- Leave `deactivationDelay` at 0. A delay holds the transition past the moment it should release.
+- An event form of `oneShot` also arms or frees the SubMod across clips, not only on the clip it played on.
+- A track filter on the SubMod stops the release at the end of the animation, because the replacement is then not the clip's own animation. Use a full-body transition, or add a time rule.
+
+For a transition into a short loop that is authored to end on the loop's first frame (a sprint start into a 0.6 s sprint loop), also set `"restartClipOnRelease": true`. When the transition releases at the end of its own animation the clip is rewound to 0, so the loop starts from its first frame. Without it the loop carries on from the transition's end time, mid-stride, and the hand-back pops. It applies only to the release at the end of the animation, not to a release caused by a rule.
+
+For an aim-in transition write `"oneShot": "after:sightedStateEnter"` with `"oneShotExpires": 0.25` instead of `true`. A one-shot bounded only by the clip replays in two cases. The game stops the sighted idle while a fire clip plays and starts it again afterwards, so every shot fired while aiming restarts the clip. And a player who aims while walking gets the walk-sighted clip (`wpnwalkforwardsighted`), so the sighted idle first starts when they stop, long after the aim began. The behavior graph sends `sightedStateEnter` once when aiming starts and `sightedStateExit` once when it ends, and nothing when the idle restarts after a shot or a stop. A standing aim starts the sighted idle on the same tick as `sightedStateEnter`, so the 0.25 s window only has to cover that tick. Measured: a standing aim, an aim with a shot fired, two separate aims, and aim then walk then stop each play the transition once per aim. Walk, aim, then stop 1 s or more later does not play it.
+
+Do not use `"oneShot": "sightedStateExit"` for this. That form stays armed until the transition has played, so after a walking aim it plays the aim-in when the player stops.
+
+To hand back earlier than the last frame, add a time rule. This one releases 0.2 s before the transition ends (`comparison: 2` = Greater):
+
+```json
+{ "condition": "AnimTimeRemaining", "comparison": 2, "numericValue": { "type": "Static", "value": 0.2 } }
+```
+
+`AnimTimeRemaining` and `AnimProgress` measure against the length of the file this SubMod ships for that clip, whether or not it is installed yet. So the rule above means "more than 0.2 s of my transition remains" before the swap, during it and after the release. When the SubMod ships no file for the clip they read the animation in the clip. `AnimTimeElapsed` always reads the clip's own time.
+
+Without `oneShot` a time rule still releases the transition, but the rule passes again each time the vanilla clip loops back to 0, so the transition replays once per loop. A replacement with no rule and no `oneShot` loops for as long as its conditions pass.
+
+#### Sprint start
+
+A sprint start goes on the sprint clip (`<weapon>\wpnsprint.hkx`), bound to `SprintStart`, with `restartClipOnRelease` so the sprint loop starts from its first frame when the start ends:
+
+```json
+{
+  "name": "Sprint start",
+  "priority": 2000,
+  "interruptible": true,
+  "oneShot": "after:SprintStart",
+  "oneShotHold": "SprintStop",
+  "restartClipOnRelease": true,
+  "deactivationDelay": 0
+}
+```
+
+`oneShotHold: "SprintStop"` covers a sprint the player ends while the start is still playing. The game fades the sprint clip out over about 15 frames from `SprintStop`. Without the hold the start keeps playing during that fade, and its own motion adds to the fade: in the harness the gun rose past the run pose and dropped back. With the hold the fade runs from the frame the start had reached.
+
+#### Sprint end
+
+The run clip also starts on an ordinary run, so the SubMod must play only after a sprint. The game sends `SprintStop` to the behavior graph on the frame it starts the run clip, so bind the one-shot to that event:
+
+```json
+{
+  "name": "Sprint-end transition",
+  "priority": 2000,
+  "interruptible": true,
+  "oneShot": "after:SprintStop",
+  "deactivationDelay": 0,
+  "conditions": []
+}
+```
+
+Measured: no replacement on an ordinary run start, and a full play of the transition from the first frame of the run clip after a sprint was toggled off.
+
+When the player stops dead the game drops that run clip generator after 14 frames, so a sprint-to-stand animation belongs on the idle clip (`<weapon>\wpnidleready.hkx`, and its variants such as `wpnidlereadya.hkx`), armed by the same event. There the arming must lapse, or the animation plays when the player keeps running and stops seconds later:
+
+```json
+{
+  "name": "Sprint to stand",
+  "priority": 2000,
+  "interruptible": true,
+  "oneShot": "after:SprintStop",
+  "oneShotExpires": 0.25,
+  "oneShotCancel": "MoveStart",
+  "oneShotMinTimeSince": { "event": "SprintStart", "seconds": 0.35 },
+  "deactivationDelay": 0
+}
+```
+
+`oneShotExpires` is game time, so it follows slow motion and pauses. It only has to cover the gap between the event and the clip starting (3 frames measured for the idle after a stop-dead). Once the animation has started the expiry no longer applies.
+
+`oneShotCancel: "MoveStart"` covers a player who stops dead and moves again before the stop has finished. The game sends `MoveStart` and starts the run clip. Without the cancel, that new run clip would join the stop's play and show the stop's pose while the player runs, then snap to the run when the stop ends. With it, the stop releases on every clip through the blend-out time and the run starts as vanilla. Sprint to run sends no `MoveStart` (measured), so the cancel does not touch that case. The release uses `customBlendOutTime`. 0.5 s worked for the SCAR sprint stop: with 0.2 s, moving again 6 frames into the stop swung the gun from the sprint pose to the run pose about twice as fast as vanilla, because the game fades the same clips toward the run at the same time. The longer release made no visible difference at the normal end of the stop, where the poses already match. Leave the stop's blend-in (`customBlendTimeOnInterrupt`) at 0. The game already fades the sprint out over about 15 frames, which covers the gap between where the sprint loop was and the stop's first frame. A blend-in starts from the idle's first frame instead of the sprint pose, so the gun slows down and then speeds up again when the stop's own motion takes over (measured on the SCAR's Weapon bone).
+
+`oneShotMinTimeSince` covers a sprint the player ends while the sprint start is still playing. A sprint stop authored from the full sprint pose would start from that pose on the run clip while the player is only part-way into the start: the view drops to the sprint pose and climbs back. Set `seconds` to the length of the sprint start, so the stop plays only after a sprint that got past its start, and the game's own sprint-to-run blend handles the short one. Measured on the SCAR: without it, a one-frame jump and about 35 extra frames of motion; with it, motion that matches vanilla's length.
+
+#### Events measured on OG 1.10.163 (first person, rifle)
+
+| Moment | Sent to the graph | Sent by the graph |
+|---|---|---|
+| Aim starts | `rifleSightedStart` | `sightedStateEnter` |
+| Aim ends | `rifleSightedEnd` | `sightedStateExit` |
+| Shot while aiming | `attackStart`, `attackRelease` | `WeaponFire` (no sighted event) |
+| Sprint starts | `SprintStart` | `PASprintStart` |
+| Sprint ends | `SprintStop` | `PASprintStop` |
+
+The in-game editor lists the event names of the player's behavior graphs next to the One Shot event field, and any other name can be typed.
+
+`IsSprinting` and `IsADS` also take `graceMs`, which keeps them true for that many milliseconds after the state ends (player only). It is a time window, so prefer an event form of `oneShot` where one fits.
 
 ### User overrides (`user.json`)
 
@@ -421,6 +543,7 @@ included in a mod release package.
 | | `bDirectPathMatching` | `1` | Exact path matching (default). `0` = leaf matching everywhere. Also in Settings |
 | | `iAutoReloadMode` | `0` | `0` = auto-reload on last round (default), `1` = auto-reload on fire when empty, `2` = suppress auto-reload (reload key only). Engine auto-reloads are always suppressed so OAR can issue full-length reload-key reloads. Also in Settings |
 | | `bPlayDryFireSound` | `1` | Play a dry-fire click when firing on empty (weapon Attack Fail sound, or vanilla 10mm dry click). Also in Settings |
+| | `bKeepContactsDuringBlends` | `1` | Keep contacts through OAR's blends. Where both poses agree on where a hand or foot sits relative to something (the weapon, the other hand, the head, chest or pelvis, the first-person camera, or a planted foot), the limb is bent (two-bone solve on its upper and lower bones) so the blended pose keeps that relationship, moving at the same rate as what it holds. Blends mix each bone in its parent's space, so without this a contact slips, clips or reaches the final pose at a different rate than the rest of the body (measured: the left hand left the SCAR's grip by up to 4.3 units on a sprint stop released early). Applies to every OAR blend: full-body blend-in and blend-out, one-shot releases and track-filter blends. Relationships the two poses do not share are left to the blend. The game's own fades are untouched |
 | **UI** | `iToggleKey` | `60` (`0x3C`) | DIK scan code for UI toggle (default **F2**; rebind in Settings) |
 | | `bRequireShift` | `0` | Require Shift + toggle key |
 | **AnimationLog** | `bLogReplace` | `1` | Log replacements in overlay |

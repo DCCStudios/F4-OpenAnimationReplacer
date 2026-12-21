@@ -157,6 +157,16 @@ public:
 		factories[a_name] = std::move(a_factory);
 	}
 
+	// Registers a retired condition name: configs that still use it parse,
+	// but the editor's "add condition" list does not offer it.
+	void RegisterHidden(const std::string& a_name, FactoryFn a_factory)
+	{
+		factories[a_name] = std::move(a_factory);
+		hiddenNames.insert(a_name);
+	}
+
+	bool IsHidden(const std::string& a_name) const { return hiddenNames.count(a_name) != 0; }
+
 	std::unique_ptr<ICondition> Create(const std::string& a_name) const
 	{
 		auto it = factories.find(a_name);
@@ -172,4 +182,5 @@ public:
 private:
 	ConditionFactory() = default;
 	std::unordered_map<std::string, FactoryFn> factories;
+	std::unordered_set<std::string> hiddenNames;
 };

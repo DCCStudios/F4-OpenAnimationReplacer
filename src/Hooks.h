@@ -27,7 +27,23 @@ void RequestConfigReload();
 // priority (game thread). Call after a priority edit so the change takes
 // effect immediately instead of waiting for a full config reload.
 void RequestLookupResort();
+class SubMod;
+// Length in seconds of the file a_subMod ships for the animation a_clip plays,
+// or false when it ships none for that clip. For the clip-time conditions.
+bool GetSubModReplacementDuration(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod, float& a_outDuration);
+// Behavior graph event names of the player's graphs, for UI pickers. The walk
+// reads live Havok data, so the UI asks and the game thread fills a cache on
+// its next tick; the snapshot is empty until then.
+void RequestPlayerEventNames();
+std::vector<std::string> GetPlayerEventNamesSnapshot();
 void SetGameFullyLoaded(bool a_loaded);
+// True between kPreLoadGame and kPostLoadGame. The "entered the world with no
+// load message" detector must stay quiet for that whole window.
+void SetSaveLoadInProgress(bool a_inProgress);
+// Defined in main.cpp. Runs the same setup as kNewGame/kPostLoadGame when the
+// player is in the world and F4SE sent neither message (console "coc" from the
+// main menu). MAIN THREAD ONLY; queued by the per-frame tick.
+void OAR_OnWorldEnteredWithoutLoadMessage();
 void SetHasActiveReplacements(bool a_has);
 bool HasActiveReplacements();
 void PopulateKnownStringData();
@@ -130,6 +146,12 @@ bool IsGraphAnnotationBackupEnabled(const void* a_graph);
 // Returns the number of annotations. MAIN THREAD ONLY.
 size_t CollectClipAnnotations(uintptr_t a_clipHandle, std::vector<std::pair<float, std::string>>& a_out);
 
+// True while any "oneShot" submod is spent for this clip generator, that is,
+// it was installed on the clip during the current play-through and released.
+// a_clipHandle is an OARClipQueryData::clipHandle; it is used as a map key
+// only, so a stale handle is safe. Thread-safe.
+bool IsAnyOneShotSpentOnClip(uintptr_t a_clipHandle);
+
 namespace Hooks
 {
 	void Install();
@@ -186,7 +208,10 @@ namespace Hooks
 	{
 		void Install();
 
-		using RunActorUpdatesFn = void(*)();
+		// The hooked call site passes three arguments (OG 1.10.163, 0xCBE2CA:
+		// mov rcx,[global]; xorps xmm1,xmm1; xor r8d,r8d; call). They must be
+		// handed on to the original, see HookedActorUpdateOG.
+		using RunActorUpdatesFn = void(*)(void* a_this, float a_delta, bool a_flag);
 		inline RunActorUpdatesFn RunActorUpdatesOrig{ nullptr };
 	}
 

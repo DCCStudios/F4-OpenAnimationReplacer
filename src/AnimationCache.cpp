@@ -956,6 +956,59 @@ bool AnimationCache::GetDonorTrackMap(const std::string& a_suffix, const void* a
 	return false;
 }
 
+void AnimationCache::CollectRootMotionFiles(const void* a_owner, std::vector<std::string>& a_outPaths,
+	size_t& a_outTotal) const
+{
+	a_outPaths.clear();
+	a_outTotal = 0;
+	if (!a_owner) return;
+	std::shared_lock lock(m_mutex);
+	for (auto& [key, files] : m_cache) {
+		for (auto& file : files) {
+			if (!file || file->owner != a_owner) continue;
+			++a_outTotal;
+			if (!file->hasExtractedMotionFixup ||
+				file->extractedMotionKind != CachedAnimation::VtableFixupKind::kDefaultAnimatedReferenceFrame) {
+				continue;
+			}
+			std::string path = file->filePath;
+			for (auto& ch : path) {
+				ch = ch == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			}
+			a_outPaths.push_back(std::move(path));
+		}
+	}
+}
+
+bool AnimationCache::RootMotionListHas(const std::vector<std::string>& a_paths,
+	const std::string& a_replacementPath)
+{
+	if (a_paths.empty() || a_replacementPath.empty()) return false;
+	std::string p = a_replacementPath;
+	for (auto& ch : p) {
+		ch = ch == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+	}
+	for (const auto& cached : a_paths) {
+		if (cached.ends_with(p) || p.ends_with(cached)) return true;
+	}
+	return false;
+}
+
+bool AnimationCache::GetOwnerDuration(const std::string& a_suffix, const void* a_owner, float& a_outDuration) const
+{
+	if (!a_owner) return false;
+	std::shared_lock lock(m_mutex);
+	auto it = m_cache.find(a_suffix);
+	if (it == m_cache.end()) return false;
+	for (auto& entry : it->second) {
+		if (entry && entry->owner == a_owner && entry->duration > 0.0f) {
+			a_outDuration = entry->duration;
+			return true;
+		}
+	}
+	return false;
+}
+
 size_t AnimationCache::GetCacheSize() const
 {
 	std::shared_lock lock(m_mutex);

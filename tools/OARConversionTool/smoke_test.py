@@ -573,6 +573,75 @@ def test_ba2_engine_integration(f: Failures) -> None:
         f.check(extract_dir3.exists(), "extraction folder kept on error even with keep=False")
 
 
+def test_ba2_write(f: Failures) -> None:
+    """The BA2 writer round-trips through the reader and merges without loss."""
+    import os
+    import zlib
+
+    from oar_conversion_tool import ba2_write
+
+    # Hash recipe self-check (guards against a stdlib/edit regression).
+    f.check(ba2_write.ba2_hash("beam01") == 0x59E3A8B0, "ba2 hash recipe matches real archive")
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        originals = {
+            r"meshes\actors\character\animations\OpenAnimationReplacer\Pack\Reload\config.json":
+                b'{"name":"Reload"}',
+            r"meshes\actors\character\animations\Reload\move.hkx": os.urandom(6000),
+            r"meshes\actors\character\animations\Reload\empty.hkx": b"",
+        }
+
+        for compress in (False, True):
+            out = tmp / f"Test - Main_{compress}.ba2"
+            b = ba2_write.Ba2Builder(compress=compress)
+            for path, data in originals.items():
+                b.add_bytes(path, data)
+            b.write(out)
+
+            info = parse_ba2(out)
+            f.check(info.archive_type == "GNRL" and info.version == 1,
+                    f"written archive is GNRL v1 (compress={compress})")
+            f.check(len(info.entries) == len(originals),
+                    f"entry count round-trips (compress={compress})")
+
+            with out.open("rb") as fh:
+                got = {}
+                for e in info.entries:
+                    fh.seek(e.offset)
+                    got[e.normalized().lower()] = (
+                        zlib.decompress(fh.read(e.size)) if e.compressed else fh.read(e.real_size))
+            ok = all(got.get(k.lower()) == v for k, v in originals.items())
+            f.check(ok, f"all file data byte-identical after round-trip (compress={compress})")
+
+        # Merge: add one, override one, keep the rest untouched.
+        base = tmp / "Merge - Main.ba2"
+        bb = ba2_write.Ba2Builder(compress=True)
+        for path, data in originals.items():
+            bb.add_bytes(path, data)
+        bb.write(base)
+        merged = ba2_write.merge_into_existing(
+            base,
+            {r"meshes\actors\character\animations\Reload\new.hkx": b"NEW",
+             r"meshes\actors\character\animations\Reload\move.hkx": b"REPLACED"},
+            compress=True,
+        )
+        out2 = tmp / "Merged.ba2"
+        merged.write(out2)
+        info2 = parse_ba2(out2)
+        f.check(len(info2.entries) == len(originals) + 1, "merge adds new file, overrides in place")
+        with out2.open("rb") as fh:
+            data2 = {}
+            for e in info2.entries:
+                fh.seek(e.offset)
+                data2[e.normalized().lower()] = (
+                    zlib.decompress(fh.read(e.size)) if e.compressed else fh.read(e.real_size))
+        f.check(data2.get(r"meshes\actors\character\animations\reload\move.hkx") == b"REPLACED",
+                "merge override wins")
+        f.check(data2.get(r"meshes\actors\character\animations\reload\new.hkx") == b"NEW",
+                "merge adds the new entry")
+
+
 def main() -> int:
     f = Failures()
     tests = [
@@ -589,6 +658,7 @@ def main() -> int:
         test_engine_validation,
         test_ba2_extract,
         test_ba2_engine_integration,
+        test_ba2_write,
     ]
     for t in tests:
         try:

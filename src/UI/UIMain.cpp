@@ -18,6 +18,40 @@
 #include <algorithm>
 #include <cctype>
 #include <mutex>
+#include "AnimationCache.h"
+
+namespace
+{
+	// Root-motion facts for one submod, read from the animation cache. Walking
+	// the cache takes its lock, so refresh at most every two seconds per submod
+	// instead of every UI frame.
+	struct SubModRootMotion
+	{
+		std::vector<std::string> paths;  // lowercased, backslashes
+		size_t total{ 0 };
+		std::chrono::steady_clock::time_point refreshed{};
+	};
+
+	const SubModRootMotion& GetSubModRootMotion(const SubMod* a_subMod)
+	{
+		static std::unordered_map<const SubMod*, SubModRootMotion> s_cache;
+		const auto now = std::chrono::steady_clock::now();
+		if (s_cache.size() > 512) s_cache.clear();  // submods are recreated on config reload
+		auto& e = s_cache[a_subMod];
+		if (e.refreshed == std::chrono::steady_clock::time_point{} ||
+			now - e.refreshed > std::chrono::seconds(2)) {
+			AnimationCache::GetSingleton()->CollectRootMotionFiles(a_subMod, e.paths, e.total);
+			e.refreshed = now;
+		}
+		return e;
+	}
+
+	bool HasRootMotion(const SubModRootMotion& a_info, const std::string& a_replacementPath)
+	{
+		return AnimationCache::RootMotionListHas(a_info.paths, a_replacementPath);
+	}
+}
+
 
 // Havok skeleton bones — matches the actual animation skeleton definition.
 // File scope because both the track filter section and the custom events
@@ -784,6 +818,183 @@ void UIMain::DrawSubModDetails(SubMod* a_subMod)
 			"Enable only for donors authored WITH root motion; pose-only replacements\n"
 			"should leave this off or the actor moves with the donor.\n"
 			"Takes effect after Reload All Configs (existing clones are rebuilt)."));
+		{
+			const auto& rm = GetSubModRootMotion(a_subMod);
+			if (!rm.paths.empty() && !preserveMotion) {
+				ImGui::PushStyleColor(ImGuiCol_Text, UICommon::Colors::Warning);
+				ImGui::TextWrapped(UICommon::T("%zu of %zu animations in this submod have root motion. "
+					"With Preserve Extracted Motion off, OAR drops it and actors play them in place "
+					"(a replaced run loop does not travel). Tick the box above, save, then use "
+					"Reload All Configs."), rm.paths.size(), rm.total);
+				ImGui::PopStyleColor();
+			} else if (!rm.paths.empty()) {
+				ImGui::TextDisabled(UICommon::T("%zu of %zu animations in this submod have root motion; OAR keeps it."),
+					rm.paths.size(), rm.total);
+			} else if (rm.total > 0 && preserveMotion) {
+				ImGui::TextDisabled(UICommon::T("No animation in this submod has root motion, so this option has no effect here."));
+			}
+		}
+
+		bool oneShot = a_subMod->IsOneShot();
+		if (ImGui::Checkbox(UICommon::T("One Shot (?)"), &oneShot)) {
+			a_subMod->SetOneShot(oneShot);
+			a_subMod->SetDirty(true);
+		}
+		if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+			UICommon::T("Plays once per start of the clip it replaces. OAR releases it at the\n"
+			"end of its own animation instead of letting it loop, and does not\n"
+			"choose it again until the game restarts that clip. After the release\n"
+			"the original (or the next matching submod) continues from the clip's\n"
+			"current time.\n\n"
+			"Meant for transition animations, usually together with Interruptible\n"
+			"and an AnimTimeElapsed, AnimTimeRemaining or AnimProgress rule."));
+
+		if (oneShot) {
+			bool restartClip = a_subMod->GetRestartClipOnRelease();
+			if (ImGui::Checkbox(UICommon::T("Restart Clip On Release (?)"), &restartClip)) {
+				a_subMod->SetRestartClipOnRelease(restartClip);
+				a_subMod->SetDirty(true);
+			}
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+				UICommon::T("When this one-shot submod releases at the end of its own animation,\n"
+				"rewind the clip to 0 so the original starts from its first frame.\n\n"
+				"Turn on for a transition into a short loop that is authored to end on\n"
+				"the loop's first frame (a sprint start). Leave off when the original\n"
+				"should carry on from the current time (an aim-in over a long idle)."));
+
+			{
+				int mode = a_subMod->GetOneShotAfterEvent() ? 1 : 0;
+				const char* modes[] = { "Until event", "After event" };
+				ImGui::SetNextItemWidth(130);
+				if (ImGui::Combo(UICommon::StableID("##oneShotEventMode"), &mode, modes, 2)) {
+					a_subMod->SetOneShotAfterEvent(mode == 1);
+					a_subMod->SetDirty(true);
+				}
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", UICommon::T(
+					"Until event: plays, then stays spent until the event arrives\n"
+					"(stays armed until it has played).\n"
+					"After event: spent until the event arrives, then plays once\n"
+					"(aim-in: after sightedStateEnter; sprint end: after SprintStop).\n"
+					"Events reach OAR for the player only; on other actors the event\n"
+					"is ignored and One Shot means once per start of the clip."));
+				ImGui::SameLine();
+			}
+			if (a_subMod->GetOneShotAfterEvent()) {
+				float expires = a_subMod->GetOneShotExpires();
+				ImGui::SetNextItemWidth(130);
+				if (ImGui::InputFloat(UICommon::T("Expires after (s) (?)##oneShotExpires"), &expires, 0.05f, 0.1f, "%.2f")) {
+					a_subMod->SetOneShotExpires(expires);
+					a_subMod->SetDirty(true);
+				}
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", UICommon::T(
+					"How long, in game seconds, the submod stays armed after the event.\n"
+					"0 = until it plays. Set about 0.25 for a sprint-to-stand animation on\n"
+					"the idle clip, so it does not play when the player keeps running and\n"
+					"stops seconds later. Once the animation has started the expiry no\n"
+					"longer applies."));
+				{
+					char sinceBuf[96]{};
+					std::snprintf(sinceBuf, sizeof(sinceBuf), "%s", a_subMod->GetOneShotMinSinceEvent().c_str());
+					float sinceSec = a_subMod->GetOneShotMinSinceSeconds();
+					ImGui::SetNextItemWidth(160);
+					bool changed = ImGui::InputText(UICommon::T("##oneShotMinSinceEvent"), sinceBuf, sizeof(sinceBuf));
+					ImGui::SameLine();
+					ImGui::SetNextItemWidth(110);
+					changed |= ImGui::InputFloat(UICommon::T("Min time since (s) (?)##oneShotMinSince"), &sinceSec, 0.05f, 0.1f, "%.2f");
+					if (changed) {
+						a_subMod->SetOneShotMinTimeSince(sinceBuf, sinceSec);
+						a_subMod->SetDirty(true);
+					}
+					if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", UICommon::T(
+						"Optional. Arm only when the event above came at least this many game\n"
+						"seconds after the event named here. For a sprint stop: SprintStart and\n"
+						"the sprint start's length, so ending a sprint during the sprint start\n"
+						"does not play a stop authored from the full sprint pose."));
+				}
+			}
+			{
+				char cancelBuf[96]{};
+				std::snprintf(cancelBuf, sizeof(cancelBuf), "%s", a_subMod->GetOneShotCancelEvent().c_str());
+				ImGui::SetNextItemWidth(220);
+				if (ImGui::InputText(UICommon::T("Cancel event (?)##oneShotCancel"), cancelBuf, sizeof(cancelBuf))) {
+					a_subMod->SetOneShotCancelEvent(cancelBuf);
+					a_subMod->SetDirty(true);
+				}
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", UICommon::T(
+					"Optional. When this event arrives the current play ends: every copy\n"
+					"releases through the blend-out time, the submod disarms until its\n"
+					"event comes again, and clips that start afterwards play the original.\n"
+					"For a sprint stop: MoveStart, so moving again during the stop hands\n"
+					"back to the run start instead of carrying the stop onto it."));
+			}
+			{
+				char holdBuf[96]{};
+				std::snprintf(holdBuf, sizeof(holdBuf), "%s", a_subMod->GetOneShotHoldEvent().c_str());
+				ImGui::SetNextItemWidth(220);
+				if (ImGui::InputText(UICommon::T("Hold event (?)##oneShotHold"), holdBuf, sizeof(holdBuf))) {
+					a_subMod->SetOneShotHoldEvent(holdBuf);
+					a_subMod->SetDirty(true);
+				}
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", UICommon::T(
+					"Optional. When this event arrives during the play, every copy stops on\n"
+					"the frame it had reached and stays there while the game fades the clip\n"
+					"out. For a sprint start: SprintStop, so ending a sprint early fades from\n"
+					"where the start was instead of playing it on during the fade."));
+			}
+			char resetBuf[96]{};
+			std::snprintf(resetBuf, sizeof(resetBuf), "%s", a_subMod->GetOneShotResetEvent().c_str());
+			ImGui::SetNextItemWidth(220);
+			if (ImGui::InputText(UICommon::T("Event (?)##oneShotReset"), resetBuf, sizeof(resetBuf))) {
+				a_subMod->SetOneShotResetEvent(resetBuf);
+				a_subMod->SetDirty(true);
+			}
+			// Picker: the events the player's behavior graphs define, filtered by
+			// what is typed. Typing any other name is still allowed.
+			ImGui::SameLine();
+			if (ImGui::BeginCombo(UICommon::StableID("##oneShotEventPick"), "", ImGuiComboFlags_NoPreview | ImGuiComboFlags_HeightLarge)) {
+				if (ImGui::IsWindowAppearing()) RequestPlayerEventNames();
+				auto pick = [&](const char* a_name) {
+					if (ImGui::Selectable(a_name, _stricmp(a_name, resetBuf) == 0)) {
+						a_subMod->SetOneShotResetEvent(a_name);
+						a_subMod->SetDirty(true);
+					}
+				};
+				ImGui::TextDisabled("%s", UICommon::T("Common"));
+				for (const char* common : { "sightedStateEnter", "sightedStateExit", "SprintStart", "SprintStop" }) pick(common);
+				ImGui::Separator();
+				const auto names = GetPlayerEventNamesSnapshot();
+				if (names.empty()) {
+					ImGui::TextDisabled("%s", UICommon::T("Load into the game to list its events.\nYou can still type any event name."));
+				} else {
+					std::string filter = resetBuf;
+					for (auto& ch : filter) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+					// An exact name in the box means the user is browsing, not filtering.
+					const bool exact = std::any_of(names.begin(), names.end(), [&](const std::string& n) { return _stricmp(n.c_str(), resetBuf) == 0; });
+					int shown = 0;
+					for (const auto& n : names) {
+						if (!filter.empty() && !exact) {
+							std::string low = n;
+							for (auto& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+							if (low.find(filter) == std::string::npos) continue;
+						}
+						if (++shown > 400) { ImGui::TextDisabled("%s", UICommon::T("More names: type part of one to filter.")); break; }
+						ImGui::PushID(shown);
+						pick(n.c_str());
+						ImGui::PopID();
+					}
+					if (shown == 0) ImGui::TextDisabled("%s", UICommon::T("No event name contains that text."));
+				}
+				ImGui::EndCombo();
+			}
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip(
+				UICommon::T("What One Shot counts as \"once\". Empty = once per start of the clip it\n"
+				"replaces. An event name = once until the behavior graph sends that\n"
+				"event, on every clip. Saved as the value of oneShot in config.json.\n\n"
+				"For an aim-in transition use After event sightedStateEnter with an\n"
+				"expiry of 0.25 s. The game restarts the sighted idle after every shot\n"
+				"fired while aiming, and first starts it at the stop after a walking\n"
+				"aim. The graph sends sightedStateEnter once, when aiming starts."));
+		}
 
 		bool replOnLoop = a_subMod->GetReplaceOnLoop();
 		if (ImGui::Checkbox(UICommon::T("Replace on Loop (?)"), &replOnLoop)) {
@@ -1212,6 +1423,14 @@ void UIMain::DrawSubModDetails(SubMod* a_subMod)
 				json["shareRandomResults"] = a_subMod->GetShareRandomResults();
 				json["replaceAnnotations"] = a_subMod->GetReplaceAnnotations();
 			json["preserveExtractedMotion"] = a_subMod->GetPreserveExtractedMotion();
+			// One setting: true, or the event that bounds it.
+			if (a_subMod->IsOneShot() && !a_subMod->GetOneShotResetEvent().empty()) json["oneShot"] = (a_subMod->GetOneShotAfterEvent() ? "after:" : "") + a_subMod->GetOneShotResetEvent();
+			else json["oneShot"] = a_subMod->IsOneShot();
+			json["restartClipOnRelease"] = a_subMod->GetRestartClipOnRelease();
+			if (a_subMod->GetOneShotExpires() > 0.0f) json["oneShotExpires"] = a_subMod->GetOneShotExpires();
+			if (!a_subMod->GetOneShotCancelEvent().empty()) json["oneShotCancel"] = a_subMod->GetOneShotCancelEvent();
+			if (!a_subMod->GetOneShotHoldEvent().empty()) json["oneShotHold"] = a_subMod->GetOneShotHoldEvent();
+			if (!a_subMod->GetOneShotMinSinceEvent().empty()) json["oneShotMinTimeSince"] = { { "event", a_subMod->GetOneShotMinSinceEvent() }, { "seconds", a_subMod->GetOneShotMinSinceSeconds() } };
 			// Round-trip annotation suppression so a UI save can't drop it.
 			if (a_subMod->suppressAllAnnotations)
 				json["suppressAnnotations"] = true;
@@ -1433,6 +1652,8 @@ void UIMain::DrawConditionSet(ConditionSet* a_condSet, SubMod* a_subMod, int a_d
 			conditionNames.reserve(factories.size());
 			for (const auto& [name, fn] : factories) {
 				(void)fn;
+				// Retired names still parse from old configs but are not offered.
+				if (factory->IsHidden(name)) continue;
 				conditionNames.push_back(name);
 			}
 			std::ranges::sort(conditionNames, [](const std::string& a_lhs, const std::string& a_rhs) {
@@ -2323,11 +2544,15 @@ void UIMain::DrawReplacementAnimList(SubMod* a_subMod)
 
 	bool editable = (currentMode != UICommon::EditorMode::kInspect);
 
-	if (ImGui::BeginTable(UICommon::StableID("AnimTable"), 3,
+	const auto& rootMotion = GetSubModRootMotion(a_subMod);
+	const bool preserveMotion = a_subMod->GetPreserveExtractedMotion();
+
+	if (ImGui::BeginTable(UICommon::StableID("AnimTable"), 4,
 		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Resizable)) {
 		ImGui::TableSetupColumn(UICommon::T("Original"), ImGuiTableColumnFlags_None, 0.4f);
 		ImGui::TableSetupColumn(UICommon::T("Replacement"), ImGuiTableColumnFlags_None, 0.5f);
 		ImGui::TableSetupColumn(UICommon::T("Variants"), ImGuiTableColumnFlags_WidthFixed, 60.f);
+		ImGui::TableSetupColumn(UICommon::T("Root motion"), ImGuiTableColumnFlags_WidthFixed, 90.f);
 		ImGui::TableHeadersRow();
 
 		for (auto* anim : anims) {
@@ -2352,6 +2577,25 @@ void UIMain::DrawReplacementAnimList(SubMod* a_subMod)
 			ImGui::TableNextColumn();
 			if (anim->HasVariants()) {
 				ImGui::Text(UICommon::T("%zu"), anim->GetVariants()->GetCount());
+			} else {
+				UICommon::TextUnformattedDisabled("-");
+			}
+
+			ImGui::TableNextColumn();
+			if (HasRootMotion(rootMotion, anim->GetReplacementPath())) {
+				if (preserveMotion) {
+					ImGui::TextColored(UICommon::Colors::Success, "%s", UICommon::T("Kept"));
+					if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", UICommon::T(
+						"This file has root motion and Preserve Extracted Motion is on,\n"
+						"so the actor travels with the replacement."));
+				} else {
+					ImGui::TextColored(UICommon::Colors::Warning, "%s", UICommon::T("Dropped"));
+					if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", UICommon::T(
+						"This file has root motion, but Preserve Extracted Motion is off\n"
+						"for this submod, so OAR drops it and the actor plays it in place.\n"
+						"Tick Preserve Extracted Motion in the submod settings, save,\n"
+						"then use Reload All Configs."));
+				}
 			} else {
 				UICommon::TextUnformattedDisabled("-");
 			}
