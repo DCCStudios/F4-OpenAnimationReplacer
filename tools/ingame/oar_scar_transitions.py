@@ -73,6 +73,7 @@ AIM_WALK_STOP = [("seq", [{"key": "event:SecondaryAttack", "startMs": 0, "holdMs
 OWNER_RULES = [{"condition": "IsReloading", "negated": True}, {"condition": "IsAttacking", "negated": True}]
 AIM_AFTER = {"oneShot": "after:sightedStateEnter", "oneShotExpires": 0.25}
 SIGHTED = "SCAR\\wpnidlesighted.hkx"
+WALK_SIGHTED = "SCAR\\wpnwalkforwardsighted.hkx"
 SPRINT_CLIP = "SCAR\\wpnsprint.hkx"
 RUN_CLIP = "SCAR\\wpnrunforwardready.hkx"
 IDLE_CLIP = "SCAR\\wpnidleready.hkx"
@@ -244,6 +245,9 @@ SCENARIOS = {
     "aim_fire_after_enter": {"submod": submod(SIGHTED, "ads_in", OWNER_RULES, **AIM_AFTER), "steps": AIM_FIRE},
     "aim_twice_after_enter": {"submod": submod(SIGHTED, "ads_in", OWNER_RULES, **AIM_AFTER), "steps": AIM_TWICE},
     "aim_walk_stop_after": {"submod": submod(SIGHTED, "ads_in", OWNER_RULES, **AIM_AFTER), "steps": AIM_WALK_STOP, "perGenerator": True},
+    # The aim-in on the walk-sighted clip too: once per aim on whichever clip the aim starts on (2026-12-21).
+    "walkaim_stop_both": {"submod": submod(SIGHTED, "ads_in", OWNER_RULES, also=[WALK_SIGHTED], **AIM_AFTER), "steps": WALK_AIM_STOP, "perGenerator": True},
+    "aim_walk_stop_both": {"submod": submod(SIGHTED, "ads_in", OWNER_RULES, also=[WALK_SIGHTED], **AIM_AFTER), "steps": AIM_WALK_STOP, "perGenerator": True},
     "aim_fire_oneshot": {"submod": submod(SIGHTED, "ads_in", oneShot=True), "steps": AIM_FIRE},
     "aim_fire_oneshot_owner_rules": {"submod": submod(SIGHTED, "ads_in", [{"condition": "IsReloading", "negated": True},
                                      {"condition": "IsAttacking", "negated": True}], oneShot=True), "steps": AIM_FIRE},

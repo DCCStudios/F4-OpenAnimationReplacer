@@ -427,6 +427,8 @@ For a transition into a short loop that is authored to end on the loop's first f
 
 For an aim-in transition write `"oneShot": "after:sightedStateEnter"` with `"oneShotExpires": 0.25` instead of `true`. A one-shot bounded only by the clip replays in two cases. The game stops the sighted idle while a fire clip plays and starts it again afterwards, so every shot fired while aiming restarts the clip. And a player who aims while walking gets the walk-sighted clip (`wpnwalkforwardsighted`), so the sighted idle first starts when they stop, long after the aim began. The behavior graph sends `sightedStateEnter` once when aiming starts and `sightedStateExit` once when it ends, and nothing when the idle restarts after a shot or a stop. A standing aim starts the sighted idle on the same tick as `sightedStateEnter`, so the 0.25 s window only has to cover that tick. Measured: a standing aim, an aim with a shot fired, two separate aims, and aim then walk then stop each play the transition once per aim. Walk, aim, then stop 1 s or more later does not play it.
 
+To play the aim-in for a walking aim as well, ship the same file as `wpnwalkforwardsighted.hkx` in the SubMod. The transition then plays once per aim on whichever clip the aim starts on, and not again at the stop, on starting to walk, or after a shot (measured).
+
 Do not use `"oneShot": "sightedStateExit"` for this. That form stays armed until the transition has played, so after a walking aim it plays the aim-in when the player stops.
 
 To hand back earlier than the last frame, add a time rule. This one releases 0.2 s before the transition ends (`comparison: 2` = Greater):
