@@ -16790,22 +16790,25 @@ namespace Hooks
 	namespace ActionFireEmptyHook
 	{
 		using NotifyFn = bool(*)(RE::IAnimationGraphManagerHolder*, const RE::BSFixedString&);
-		static NotifyFn _OriginalNotify = nullptr;
+		static NotifyFn s_actorNotify = nullptr;
+		static NotifyFn s_playerNotify = nullptr;
 
 		// SEH wrapper must live in its own function — MSVC forbids __try in the
 		// same function as C++ objects with destructors (unique_lock below).
-		static bool CallOriginalNotifySEH(RE::IAnimationGraphManagerHolder* a_this, const RE::BSFixedString& a_eventName)
+		static bool CallOriginalNotifySEH(NotifyFn a_original, RE::IAnimationGraphManagerHolder* a_this, const RE::BSFixedString& a_eventName)
 		{
 			__try {
-				return _OriginalNotify(a_this, a_eventName);
+				return a_original(a_this, a_eventName);
 			} __except (EXCEPTION_EXECUTE_HANDLER) {
 				return false;
 			}
 		}
 
+		template <NotifyFn& Original>
 		static bool HookedNotifyAnimGraph(RE::IAnimationGraphManagerHolder* a_this, const RE::BSFixedString& a_eventName)
 		{
-			// Check if this is ActionFireEmpty
+			// Allow nested game notifications but bound cycles through other hooks.
+			if (!Original || s_notifyAnimGraphDepth >= 32) return false;
 			const char* evtStr = a_eventName.c_str();
 			if (evtStr) OARTestExports::NoteAnimEvent(">", evtStr);
 			if (evtStr) {
@@ -16830,31 +16833,25 @@ namespace Hooks
 			// Depth wraps the original call so any clip Update/Activate that runs
 			// as a consequence of this notify sees s_notifyAnimGraphDepth > 0.
 			++s_notifyAnimGraphDepth;
-			const bool result = CallOriginalNotifySEH(a_this, a_eventName);
+			const bool result = CallOriginalNotifySEH(Original, a_this, a_eventName);
 			--s_notifyAnimGraphDepth;
 			return result;
 		}
 
 		void Install()
 		{
-			// Actor IAnimationGraphManagerHolder vtable = Actor VTABLE array index 5
-			REL::Relocation<uintptr_t> actorAnimGraphVtbl{ REL::ID(453840) };
-			_OriginalNotify = reinterpret_cast<NotifyFn>(
-				actorAnimGraphVtbl.write_vfunc(1, &HookedNotifyAnimGraph));
+			static std::once_flag installed;
+			std::call_once(installed, [] {
+				REL::Relocation<uintptr_t> actorVtbl{ REL::ID(453840) };
+				REL::Relocation<uintptr_t> playerVtbl{ REL::ID(1276847) };
+				s_actorNotify = reinterpret_cast<NotifyFn>(
+					actorVtbl.write_vfunc(1, &HookedNotifyAnimGraph<s_actorNotify>));
+				s_playerNotify = reinterpret_cast<NotifyFn>(
+					playerVtbl.write_vfunc(1, &HookedNotifyAnimGraph<s_playerNotify>));
 
-			// PlayerCharacter has its own copy of that interface vtable (array index 5).
-			// Hook it too so player-side notifies (the crash path) update the depth.
-			REL::Relocation<uintptr_t> playerAnimGraphVtbl{ REL::ID(1276847) };
-			auto* playerPrev = reinterpret_cast<NotifyFn>(
-				playerAnimGraphVtbl.write_vfunc(1, &HookedNotifyAnimGraph));
-			if (playerPrev != _OriginalNotify && playerPrev != &HookedNotifyAnimGraph) {
-				logger::warn("[OAR] PlayerCharacter NotifyAnimationGraphImpl differs from Actor "
-					"({:X} vs {:X}) — depth tracking uses Actor original",
-					reinterpret_cast<uintptr_t>(playerPrev),
-					reinterpret_cast<uintptr_t>(_OriginalNotify));
-			}
-
-			logger::info("[OAR] NotifyAnimationGraphImpl hooks installed (Actor + PlayerCharacter; ActionFireEmpty + reentrancy depth)");
+				logger::info("[OAR] NotifyAnimationGraphImpl hooks installed (Actor previous={:X}, PlayerCharacter previous={:X})",
+					reinterpret_cast<uintptr_t>(s_actorNotify), reinterpret_cast<uintptr_t>(s_playerNotify));
+			});
 		}
 	}
 
